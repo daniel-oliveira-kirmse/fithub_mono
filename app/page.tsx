@@ -33,11 +33,13 @@ import {
   Flame,
   History,
   LogOut,
+  Moon,
   Pause,
   Play,
   Plus,
   RotateCcw,
   Settings,
+  Sun,
   Timer,
   TrendingUp,
   Upload,
@@ -66,9 +68,44 @@ import {
 
 type ActiveTab = 'daily' | 'analytics' | 'config';
 type AppAccessMode = 'pending' | 'cloud' | 'local';
+type ThemeMode = 'dark' | 'light';
+
+const THEME_CSS_VARS: Record<ThemeMode, Record<string, string>> = {
+  dark: {
+    '--background': '#000000',
+    '--foreground': '#ffffff',
+    '--color-black': '#000000',
+    '--color-white': '#ffffff',
+    '--color-zinc-950': '#09090b',
+    '--color-zinc-900': '#18181b',
+    '--color-zinc-800': '#27272a',
+    '--color-zinc-700': '#3f3f46',
+    '--color-zinc-600': '#52525b',
+    '--color-zinc-500': '#71717a',
+    '--color-zinc-400': '#a1a1aa',
+    '--color-zinc-300': '#d4d4d8',
+    '--color-zinc-200': '#e4e4e7',
+  },
+  light: {
+    '--background': '#ffffff',
+    '--foreground': '#09090b',
+    '--color-black': '#ffffff',
+    '--color-white': '#09090b',
+    '--color-zinc-950': '#fafafa',
+    '--color-zinc-900': '#f4f4f5',
+    '--color-zinc-800': '#e4e4e7',
+    '--color-zinc-700': '#d4d4d8',
+    '--color-zinc-600': '#a1a1aa',
+    '--color-zinc-500': '#71717a',
+    '--color-zinc-400': '#52525b',
+    '--color-zinc-300': '#3f3f46',
+    '--color-zinc-200': '#27272a',
+  },
+};
 
 const LS_KEYS = {
   ACCESS_MODE: 'fithub_mono_access_mode_v1',
+  THEME: 'fithub_mono_theme_v1',
   SCHEDULE: 'fithub_mono_schedule_v1',
   WEIGHTS: 'fithub_mono_weights_v1',
   REPS: 'fithub_mono_reps_v1',
@@ -160,6 +197,7 @@ export default function FitHubMonoPage() {
 
   // Controle de acesso & Supabase
   const [hydrated, setHydrated] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>('dark');
   const [accessMode, setAccessMode] = useState<AppAccessMode>('pending');
   const [user, setUser] = useState<User | null>(null);
   const [emailInput, setEmailInput] = useState('');
@@ -291,6 +329,11 @@ export default function FitHubMonoPage() {
       setTodayIso(nowIso);
       setSelectedDate(nowIso);
 
+      const savedTheme = localStorage.getItem(LS_KEYS.THEME);
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        setTheme(savedTheme);
+      }
+
       const savedMode = localStorage.getItem(LS_KEYS.ACCESS_MODE);
       const savedSchedule = safeJsonParse<ScheduleMap>(
         localStorage.getItem(LS_KEYS.SCHEDULE),
@@ -378,6 +421,32 @@ export default function FitHubMonoPage() {
       authSubscription?.unsubscribe();
     };
   }, [loadFromCloud]);
+
+  // Sincronização do tema claro/escuro
+  useEffect(() => {
+    const root = document.documentElement;
+    const vars = THEME_CSS_VARS[theme];
+    for (const [prop, value] of Object.entries(vars)) {
+      root.style.setProperty(prop, value);
+      document.body.style.setProperty(prop, value);
+    }
+    root.style.colorScheme = theme;
+    root.setAttribute('data-theme', theme);
+    if (theme === 'light') {
+      root.classList.remove('dark');
+      root.classList.add('light');
+    } else {
+      root.classList.remove('light');
+      root.classList.add('dark');
+    }
+    if (hydrated) {
+      localStorage.setItem(LS_KEYS.THEME, theme);
+    }
+  }, [theme, hydrated]);
+
+  const handleToggleTheme = () => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
 
   // Persistência local automática
   useEffect(() => {
@@ -685,6 +754,34 @@ export default function FitHubMonoPage() {
       }
     }
   };
+
+  const chartTheme = useMemo(
+    () =>
+      theme === 'dark'
+        ? {
+            grid: '#27272a',
+            axis: '#71717a',
+            tick: '#a1a1aa',
+            tooltipBg: '#09090b',
+            tooltipBorder: '#27272a',
+            tooltipText: '#ffffff',
+            lineStroke: '#ffffff',
+            gradientStop: '#ffffff',
+            barFill: '#e4e4e7',
+          }
+        : {
+            grid: '#e4e4e7',
+            axis: '#a1a1aa',
+            tick: '#52525b',
+            tooltipBg: '#ffffff',
+            tooltipBorder: '#e4e4e7',
+            tooltipText: '#09090b',
+            lineStroke: '#09090b',
+            gradientStop: '#09090b',
+            barFill: '#18181b',
+          },
+    [theme]
+  );
 
   // Analytics & KPIs
   const analytics = useMemo(() => {
@@ -1008,9 +1105,15 @@ export default function FitHubMonoPage() {
     window.setTimeout(() => setCopiedNotion(false), 2000);
   };
 
+  const rootThemeStyle = THEME_CSS_VARS[theme] as React.CSSProperties;
+
   if (!hydrated) {
     return (
-      <main className="min-h-screen bg-black text-white flex items-center justify-center p-6">
+      <main
+        style={rootThemeStyle}
+        data-theme={theme}
+        className="min-h-screen bg-black text-white flex items-center justify-center p-6"
+      >
         <div className="flex items-center gap-3 border border-zinc-800 bg-zinc-950 px-5 py-3 rounded-lg font-mono text-xs tracking-widest uppercase text-zinc-400">
           <Dumbbell className="w-4 h-4 text-white animate-pulse" />
           Inicializando FitHub Mono...
@@ -1022,7 +1125,11 @@ export default function FitHubMonoPage() {
   // Tela Auth Gate + Acesso Offline imediato
   if (accessMode === 'pending') {
     return (
-      <main className="min-h-screen bg-black text-white flex items-center justify-center p-4">
+      <main
+        style={rootThemeStyle}
+        data-theme={theme}
+        className="min-h-screen bg-black text-white flex items-center justify-center p-4"
+      >
         <div className="w-full max-w-md border border-zinc-800 bg-zinc-950 rounded-xl p-6 sm:p-8 space-y-6">
           <div className="border-b border-zinc-800 pb-5">
             <div className="flex items-center justify-between">
@@ -1034,9 +1141,28 @@ export default function FitHubMonoPage() {
                   FITHUB MONO
                 </span>
               </div>
-              <span className="font-mono text-[10px] uppercase tracking-widest px-2 py-1 rounded border border-zinc-800 text-zinc-400">
-                v1.0 PWA
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-widest px-2 py-1 rounded border border-zinc-800 text-zinc-400">
+                  v1.0 PWA
+                </span>
+                <button
+                  type="button"
+                  onClick={handleToggleTheme}
+                  aria-label={
+                    theme === 'dark'
+                      ? 'Alternar para modo claro'
+                      : 'Alternar para modo escuro'
+                  }
+                  title={theme === 'dark' ? 'Modo claro' : 'Modo escuro'}
+                  className="p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:text-white transition-colors"
+                >
+                  {theme === 'dark' ? (
+                    <Moon className="w-3.5 h-3.5" />
+                  ) : (
+                    <Sun className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1118,7 +1244,11 @@ export default function FitHubMonoPage() {
   }
 
   return (
-    <div className="min-h-screen bg-black text-white pb-24">
+    <div
+      style={rootThemeStyle}
+      data-theme={theme}
+      className="min-h-screen bg-black text-white pb-24"
+    >
       {/* Top Navigation Header */}
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-black/95 backdrop-blur">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1154,6 +1284,24 @@ export default function FitHubMonoPage() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              aria-label={
+                theme === 'dark'
+                  ? 'Alternar para modo claro'
+                  : 'Alternar para modo escuro'
+              }
+              title={theme === 'dark' ? 'Modo claro' : 'Modo escuro'}
+              className="p-2 rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600 hover:text-white transition-colors"
+            >
+              {theme === 'dark' ? (
+                <Moon className="w-3.5 h-3.5" />
+              ) : (
+                <Sun className="w-3.5 h-3.5" />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => setTimerOpen((prev) => !prev)}
@@ -1789,32 +1937,32 @@ export default function FitHubMonoPage() {
                         >
                           <stop
                             offset="5%"
-                            stopColor="#ffffff"
+                            stopColor={chartTheme.gradientStop}
                             stopOpacity={0.32}
                           />
                           <stop
                             offset="95%"
-                            stopColor="#ffffff"
+                            stopColor={chartTheme.gradientStop}
                             stopOpacity={0.02}
                           />
                         </linearGradient>
                       </defs>
-                      <CartesianGrid stroke="#27272a" strokeDasharray="3 3" />
+                      <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" />
                       <XAxis
                         dataKey="date"
-                        stroke="#71717a"
-                        tick={{ fill: '#a1a1aa', fontSize: 11 }}
+                        stroke={chartTheme.axis}
+                        tick={{ fill: chartTheme.tick, fontSize: 11 }}
                       />
                       <YAxis
-                        stroke="#71717a"
-                        tick={{ fill: '#a1a1aa', fontSize: 11 }}
+                        stroke={chartTheme.axis}
+                        tick={{ fill: chartTheme.tick, fontSize: 11 }}
                       />
                       <Tooltip
                         contentStyle={{
-                          backgroundColor: '#09090b',
-                          borderColor: '#27272a',
+                          backgroundColor: chartTheme.tooltipBg,
+                          borderColor: chartTheme.tooltipBorder,
                           borderRadius: '8px',
-                          color: '#ffffff',
+                          color: chartTheme.tooltipText,
                           fontSize: '12px',
                         }}
                       />
@@ -1822,7 +1970,7 @@ export default function FitHubMonoPage() {
                         type="monotone"
                         dataKey="peso"
                         name="Carga (kg)"
-                        stroke="#ffffff"
+                        stroke={chartTheme.lineStroke}
                         strokeWidth={2}
                         fill="url(#monoWeightGradient)"
                       />
@@ -1850,29 +1998,29 @@ export default function FitHubMonoPage() {
                       data={analytics.muscleVolumeData}
                       margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
                     >
-                      <CartesianGrid stroke="#27272a" strokeDasharray="3 3" />
+                      <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" />
                       <XAxis
                         dataKey="muscle"
-                        stroke="#71717a"
-                        tick={{ fill: '#a1a1aa', fontSize: 10 }}
+                        stroke={chartTheme.axis}
+                        tick={{ fill: chartTheme.tick, fontSize: 10 }}
                       />
                       <YAxis
-                        stroke="#71717a"
-                        tick={{ fill: '#a1a1aa', fontSize: 11 }}
+                        stroke={chartTheme.axis}
+                        tick={{ fill: chartTheme.tick, fontSize: 11 }}
                       />
                       <Tooltip
                         contentStyle={{
-                          backgroundColor: '#09090b',
-                          borderColor: '#27272a',
+                          backgroundColor: chartTheme.tooltipBg,
+                          borderColor: chartTheme.tooltipBorder,
                           borderRadius: '8px',
-                          color: '#ffffff',
+                          color: chartTheme.tooltipText,
                           fontSize: '12px',
                         }}
                       />
                       <Bar
                         dataKey="series"
                         name="Séries Válidas"
-                        fill="#e4e4e7"
+                        fill={chartTheme.barFill}
                         radius={[4, 4, 0, 0]}
                       />
                     </BarChart>
