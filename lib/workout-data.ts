@@ -1,4 +1,13 @@
-export type WorkoutCode = 'A' | 'B' | 'C' | 'UPPER' | 'LOWER' | 'REST';
+import {
+  type ExerciseCatalogItem,
+  SYSTEM_EXERCISE_CATALOG,
+  normalizeSearchText,
+  slugifyText,
+} from './exercise-catalog';
+
+export type WorkoutCode = string;
+
+export const REST_CODE = 'REST';
 
 export type AttendanceStatus = 'completed' | 'missed' | 'rest';
 
@@ -18,6 +27,8 @@ export interface ExerciseDefinition {
   sets: number;
   reps: number;
   defaultKg: number;
+  catalogId?: string;
+  equipment?: string;
 }
 
 export interface WorkoutDefinition {
@@ -25,6 +36,16 @@ export interface WorkoutDefinition {
   title: string;
   subtitle: string;
   exercises: ExerciseDefinition[];
+}
+
+export type WorkoutsMap = Record<string, WorkoutDefinition>;
+
+export interface WorkoutPreset {
+  id: string;
+  name: string;
+  description: string;
+  schedule: ScheduleMap;
+  workouts: WorkoutsMap;
 }
 
 export interface AttendanceLog {
@@ -55,6 +76,8 @@ export interface BackupPayload {
   version: string;
   exportedAt: string;
   schedule: ScheduleMap;
+  workouts?: WorkoutsMap;
+  customCatalog?: ExerciseCatalogItem[];
   weights: Record<string, number>;
   attendanceLogs: AttendanceLog[];
   exerciseLogs: ExerciseLog[];
@@ -89,7 +112,7 @@ export const DEFAULT_SCHEDULE: ScheduleMap = {
   '6': 'LOWER',
 };
 
-export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
+export const DEFAULT_WORKOUTS: WorkoutsMap = {
   A: {
     code: 'A',
     title: 'TREINO A',
@@ -97,8 +120,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
     exercises: [
       {
         id: 'a-voador',
+        catalogId: 'voador',
         name: 'Voador',
         muscleGroup: 'Peito',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -110,8 +135,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-supino-reto-maquina',
+        catalogId: 'supino-reto-maquina',
         name: 'Supino Reto na Máquina',
         muscleGroup: 'Peito',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -123,8 +150,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-supino-inclinado-halteres',
+        catalogId: 'supino-inclinado-halteres',
         name: 'Supino Inclinado com Halteres',
         muscleGroup: 'Peito',
+        equipment: 'Halteres',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -136,8 +165,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-cross-over',
+        catalogId: 'cross-over',
         name: 'Cross Over',
         muscleGroup: 'Peito',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -149,8 +180,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-desenvolvimento-maquina',
+        catalogId: 'desenvolvimento-maquina',
         name: 'Desenvolvimento Máquina',
         muscleGroup: 'Ombros',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -162,8 +195,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-elevacao-lateral',
+        catalogId: 'elevacao-lateral',
         name: 'Elevação Lateral',
         muscleGroup: 'Ombros',
+        equipment: 'Halteres',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -175,8 +210,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-triceps-pulley',
+        catalogId: 'triceps-pulley',
         name: 'Tríceps Pulley',
         muscleGroup: 'Tríceps',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -188,8 +225,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-triceps-frances',
+        catalogId: 'triceps-frances',
         name: 'Tríceps Francês',
         muscleGroup: 'Tríceps',
+        equipment: 'Halteres',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -201,8 +240,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'a-abs',
+        catalogId: 'abs',
         name: 'ABS',
         muscleGroup: 'Abdômen',
+        equipment: 'Livre / Acessório',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -221,8 +262,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
     exercises: [
       {
         id: 'b-puxada-neutra-aberta',
+        catalogId: 'puxada-neutra-aberta',
         name: 'Puxada Neutra Aberta',
         muscleGroup: 'Costas',
+        equipment: 'Polia / Cabo',
         warmupLabel: '1x 15 reps (30%)',
         warmupPct: 0.3,
         prepLabel: '1x 8 reps (80%)',
@@ -234,8 +277,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-remada-cavalinho-aberta',
+        catalogId: 'remada-cavalinho-aberta',
         name: 'Remada Cavalinho Aberta',
         muscleGroup: 'Costas',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -247,8 +292,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-remada-baixa-neutra',
+        catalogId: 'remada-baixa-neutra',
         name: 'Remada Baixa Neutra',
         muscleGroup: 'Costas',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -260,8 +307,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-pulldown-polia-corda',
+        catalogId: 'pulldown-polia-corda',
         name: 'Pulldown Polia com Corda',
         muscleGroup: 'Costas',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -273,8 +322,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-crucifixo-inverso',
+        catalogId: 'crucifixo-inverso',
         name: 'Crucifixo Inverso',
         muscleGroup: 'Ombros',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -286,8 +337,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-biceps-banco-scott',
+        catalogId: 'biceps-banco-scott',
         name: 'Bíceps Banco Scott',
         muscleGroup: 'Bíceps',
+        equipment: 'Barra',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -299,8 +352,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-biceps-bayesian',
+        catalogId: 'biceps-bayesian',
         name: 'Bíceps Bayesian',
         muscleGroup: 'Bíceps',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -312,8 +367,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'b-panturrilha-pe-leg45',
+        catalogId: 'panturrilha-pe-leg45',
         name: 'Panturrilha em Pé ou no Leg 45',
         muscleGroup: 'Panturrilha',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -332,8 +389,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
     exercises: [
       {
         id: 'c-cadeira-extensora',
+        catalogId: 'cadeira-extensora',
         name: 'Cadeira Extensora',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -345,8 +404,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'c-leg-45',
+        catalogId: 'leg-45',
         name: 'Leg 45',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -358,8 +419,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'c-agachamento-hack',
+        catalogId: 'agachamento-hack',
         name: 'Agachamento Hack',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -371,8 +434,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'c-mesa-flexora',
+        catalogId: 'mesa-flexora',
         name: 'Mesa Flexora',
         muscleGroup: 'Isquiotibiais',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -384,8 +449,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'c-cadeira-flexora',
+        catalogId: 'cadeira-flexora',
         name: 'Cadeira Flexora',
         muscleGroup: 'Isquiotibiais',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -404,8 +471,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
     exercises: [
       {
         id: 'u-voador',
+        catalogId: 'voador',
         name: 'Voador',
         muscleGroup: 'Peito',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -417,8 +486,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-cross-over',
+        catalogId: 'cross-over',
         name: 'Cross Over',
         muscleGroup: 'Peito',
+        equipment: 'Polia / Cabo',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -430,8 +501,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-elevacao-lateral',
+        catalogId: 'elevacao-lateral',
         name: 'Elevação Lateral',
         muscleGroup: 'Ombros',
+        equipment: 'Halteres',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -443,8 +516,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-triceps-frances-polia',
+        catalogId: 'triceps-frances-polia',
         name: 'Tríceps Francês na Polia',
         muscleGroup: 'Tríceps',
+        equipment: 'Polia / Cabo',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -456,8 +531,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-puxada-pronada',
+        catalogId: 'puxada-pronada',
         name: 'Puxada Pronada',
         muscleGroup: 'Costas',
+        equipment: 'Polia / Cabo',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -469,8 +546,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-remada-baixa',
+        catalogId: 'remada-baixa',
         name: 'Remada Baixa',
         muscleGroup: 'Costas',
+        equipment: 'Polia / Cabo',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -482,8 +561,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-biceps-bayesian',
+        catalogId: 'biceps-bayesian',
         name: 'Bíceps Bayesian',
         muscleGroup: 'Bíceps',
+        equipment: 'Polia / Cabo',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -495,8 +576,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'u-abs',
+        catalogId: 'abs',
         name: 'ABS',
         muscleGroup: 'Abdômen',
+        equipment: 'Livre / Acessório',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -515,8 +598,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
     exercises: [
       {
         id: 'l-cadeira-extensora',
+        catalogId: 'cadeira-extensora',
         name: 'Cadeira Extensora',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -528,8 +613,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'l-leg-45',
+        catalogId: 'leg-45',
         name: 'Leg 45',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -541,8 +628,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'l-agachamento-hack',
+        catalogId: 'agachamento-hack',
         name: 'Agachamento Hack',
         muscleGroup: 'Quadríceps',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -554,8 +643,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'l-mesa-flexora',
+        catalogId: 'mesa-flexora',
         name: 'Mesa Flexora',
         muscleGroup: 'Isquiotibiais',
+        equipment: 'Máquina',
         warmupLabel: '1x 15 reps (30-40%)',
         warmupPct: 0.35,
         prepLabel: '1x 8 reps (80%)',
@@ -567,8 +658,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'l-cadeira-flexora',
+        catalogId: 'cadeira-flexora',
         name: 'Cadeira Flexora',
         muscleGroup: 'Isquiotibiais',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '1x 8 reps (70-80%)',
@@ -580,8 +673,10 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
       },
       {
         id: 'l-panturrilha',
+        catalogId: 'panturrilha',
         name: 'Panturrilha',
         muscleGroup: 'Panturrilha',
+        equipment: 'Máquina',
         warmupLabel: '—',
         warmupPct: null,
         prepLabel: '—',
@@ -601,20 +696,393 @@ export const WORKOUTS: Record<WorkoutCode, WorkoutDefinition> = {
   },
 };
 
-export const ALL_EXERCISES: (ExerciseDefinition & { workoutCode: WorkoutCode })[] =
-  (['A', 'B', 'C', 'UPPER', 'LOWER'] as WorkoutCode[]).flatMap((code) =>
-    WORKOUTS[code].exercises.map((exercise) => ({
+export const WORKOUTS: WorkoutsMap = DEFAULT_WORKOUTS;
+
+export function normalizeWorkoutCode(raw: string): string {
+  const cleaned = normalizeSearchText(raw)
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9_-]+/g, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 16);
+  return cleaned || 'TREINO';
+}
+
+export function buildWarmupLabel(pct: number | null): string {
+  if (pct === null) return '—';
+  return `1x 15 reps (${Math.round(pct * 100)}%)`;
+}
+
+export function buildPrepLabel(pct: number | null): string {
+  if (pct === null) return '—';
+  return `1x 8 reps (${Math.round(pct * 100)}%)`;
+}
+
+export function buildValidLabel(sets: number, reps: number): string {
+  return `${sets}x ${reps} reps (100%)`;
+}
+
+export function createExerciseFromCatalog(
+  workoutCode: string,
+  item: ExerciseCatalogItem,
+  existingIds: Set<string>,
+  defaultKg = 20
+): ExerciseDefinition {
+  const baseId = `${slugifyText(workoutCode)}-${slugifyText(item.id)}`;
+  let uniqueId = baseId;
+  let suffix = 2;
+  while (existingIds.has(uniqueId)) {
+    uniqueId = `${baseId}-${suffix}`;
+    suffix += 1;
+  }
+  existingIds.add(uniqueId);
+
+  return {
+    id: uniqueId,
+    catalogId: item.id,
+    name: item.name,
+    muscleGroup: item.muscleGroup,
+    equipment: item.equipment,
+    warmupLabel: buildWarmupLabel(item.defaultWarmupPct),
+    warmupPct: item.defaultWarmupPct,
+    prepLabel: buildPrepLabel(item.defaultPrepPct),
+    prepPct: item.defaultPrepPct,
+    validLabel: buildValidLabel(item.defaultSets, item.defaultReps),
+    sets: item.defaultSets,
+    reps: item.defaultReps,
+    defaultKg: sanitizeNonNegativeNumber(defaultKg, 20),
+  };
+}
+
+function buildExercisesFromCatalogIds(
+  workoutCode: string,
+  specs: { id: string; sets?: number; reps?: number; kg: number }[]
+): ExerciseDefinition[] {
+  const usedIds = new Set<string>();
+  const catalogById = new Map(SYSTEM_EXERCISE_CATALOG.map((c) => [c.id, c]));
+  const result: ExerciseDefinition[] = [];
+
+  for (const spec of specs) {
+    const item = catalogById.get(spec.id);
+    if (!item) continue;
+    const base = createExerciseFromCatalog(workoutCode, item, usedIds, spec.kg);
+    const sets = spec.sets ?? base.sets;
+    const reps = spec.reps ?? base.reps;
+    result.push({
+      ...base,
+      sets,
+      reps,
+      validLabel: buildValidLabel(sets, reps),
+    });
+  }
+
+  return result;
+}
+
+export function ensureRestWorkout(workouts: WorkoutsMap): WorkoutsMap {
+  if (workouts[REST_CODE]) {
+    return workouts;
+  }
+  return {
+    ...workouts,
+    [REST_CODE]: {
+      code: REST_CODE,
+      title: 'DESCANSO',
+      subtitle: 'Recuperação Ativa & Regeneração Muscular',
+      exercises: [],
+    },
+  };
+}
+
+export function cloneWorkoutsMap(workouts: WorkoutsMap): WorkoutsMap {
+  const copy: WorkoutsMap = {};
+  for (const [code, def] of Object.entries(workouts)) {
+    copy[code] = {
+      ...def,
+      exercises: def.exercises.map((ex) => ({ ...ex })),
+    };
+  }
+  return ensureRestWorkout(copy);
+}
+
+export const WORKOUT_PRESETS: WorkoutPreset[] = [
+  {
+    id: 'fithub-default',
+    name: 'Meu Treino Padrão (ABC + Upper/Lower)',
+    description: 'Divisão original: Seg A, Ter B, Qua C, Qui Descanso, Sex Upper, Sáb Lower.',
+    schedule: { ...DEFAULT_SCHEDULE },
+    workouts: cloneWorkoutsMap(DEFAULT_WORKOUTS),
+  },
+  {
+    id: 'ppl-6x',
+    name: 'Push / Pull / Legs (6x)',
+    description: 'Empurrar, Puxar e Pernas duas vezes na semana com 1 descanso no domingo.',
+    schedule: {
+      '0': 'REST',
+      '1': 'PUSH',
+      '2': 'PULL',
+      '3': 'LEGS',
+      '4': 'PUSH',
+      '5': 'PULL',
+      '6': 'LEGS',
+    },
+    workouts: ensureRestWorkout({
+      PUSH: {
+        code: 'PUSH',
+        title: 'PUSH (Empurrar)',
+        subtitle: 'Peito, Ombros e Tríceps',
+        exercises: buildExercisesFromCatalogIds('PUSH', [
+          { id: 'supino-reto-barra', sets: 3, reps: 8, kg: 60 },
+          { id: 'supino-inclinado-halteres', sets: 3, reps: 10, kg: 24 },
+          { id: 'voador', sets: 3, reps: 12, kg: 45 },
+          { id: 'desenvolvimento-halteres', sets: 3, reps: 10, kg: 18 },
+          { id: 'elevacao-lateral', sets: 4, reps: 12, kg: 10 },
+          { id: 'triceps-corda-polia', sets: 3, reps: 12, kg: 25 },
+          { id: 'triceps-frances-polia', sets: 3, reps: 10, kg: 25 },
+        ]),
+      },
+      PULL: {
+        code: 'PULL',
+        title: 'PULL (Puxar)',
+        subtitle: 'Costas, Posterior de Ombro e Bíceps',
+        exercises: buildExercisesFromCatalogIds('PULL', [
+          { id: 'puxada-pronada', sets: 3, reps: 10, kg: 55 },
+          { id: 'remada-curvada-barra', sets: 3, reps: 8, kg: 50 },
+          { id: 'remada-baixa-neutra', sets: 3, reps: 10, kg: 55 },
+          { id: 'crucifixo-inverso', sets: 3, reps: 12, kg: 12 },
+          { id: 'rosca-direta-barra-w', sets: 3, reps: 10, kg: 24 },
+          { id: 'rosca-martelo-halteres', sets: 3, reps: 10, kg: 14 },
+        ]),
+      },
+      LEGS: {
+        code: 'LEGS',
+        title: 'LEGS (Pernas Completo)',
+        subtitle: 'Quadríceps, Isquiotibiais, Glúteos e Panturrilha',
+        exercises: buildExercisesFromCatalogIds('LEGS', [
+          { id: 'agachamento-livre-barra', sets: 3, reps: 8, kg: 80 },
+          { id: 'leg-45', sets: 3, reps: 10, kg: 160 },
+          { id: 'cadeira-extensora', sets: 3, reps: 12, kg: 50 },
+          { id: 'levantamento-terra-romeno', sets: 3, reps: 8, kg: 70 },
+          { id: 'mesa-flexora', sets: 3, reps: 10, kg: 40 },
+          { id: 'panturrilha-em-pe-maquina', sets: 4, reps: 15, kg: 70 },
+          { id: 'abdominal-supra-polia', sets: 3, reps: 15, kg: 30 },
+        ]),
+      },
+    }),
+  },
+  {
+    id: 'upper-lower-4x',
+    name: 'Upper / Lower (4x)',
+    description: '4 treinos semanais equilibrados (Seg/Ter/Qui/Sex) com 3 dias de recuperação.',
+    schedule: {
+      '0': 'REST',
+      '1': 'UPPER-A',
+      '2': 'LOWER-A',
+      '3': 'REST',
+      '4': 'UPPER-B',
+      '5': 'LOWER-B',
+      '6': 'REST',
+    },
+    workouts: ensureRestWorkout({
+      'UPPER-A': {
+        code: 'UPPER-A',
+        title: 'UPPER A',
+        subtitle: 'Superiores Foco em Força',
+        exercises: buildExercisesFromCatalogIds('UPPER-A', [
+          { id: 'supino-reto-barra', sets: 3, reps: 6, kg: 65 },
+          { id: 'remada-curvada-barra', sets: 3, reps: 8, kg: 55 },
+          { id: 'desenvolvimento-militar-barra', sets: 3, reps: 8, kg: 35 },
+          { id: 'puxada-neutra-aberta', sets: 3, reps: 10, kg: 55 },
+          { id: 'triceps-pulley', sets: 3, reps: 10, kg: 35 },
+          { id: 'rosca-direta-barra-w', sets: 3, reps: 10, kg: 24 },
+        ]),
+      },
+      'LOWER-A': {
+        code: 'LOWER-A',
+        title: 'LOWER A',
+        subtitle: 'Inferiores Foco em Quadríceps',
+        exercises: buildExercisesFromCatalogIds('LOWER-A', [
+          { id: 'agachamento-livre-barra', sets: 3, reps: 8, kg: 80 },
+          { id: 'leg-45', sets: 3, reps: 10, kg: 170 },
+          { id: 'cadeira-extensora', sets: 3, reps: 12, kg: 55 },
+          { id: 'mesa-flexora', sets: 3, reps: 10, kg: 40 },
+          { id: 'panturrilha-em-pe-maquina', sets: 4, reps: 15, kg: 75 },
+          { id: 'prancha-isometrica', sets: 3, reps: 45, kg: 0 },
+        ]),
+      },
+      'UPPER-B': {
+        code: 'UPPER-B',
+        title: 'UPPER B',
+        subtitle: 'Superiores Foco em Hipertrofia',
+        exercises: buildExercisesFromCatalogIds('UPPER-B', [
+          { id: 'supino-inclinado-halteres', sets: 3, reps: 10, kg: 26 },
+          { id: 'remada-baixa-neutra', sets: 3, reps: 10, kg: 55 },
+          { id: 'voador', sets: 3, reps: 12, kg: 45 },
+          { id: 'elevacao-lateral-polia', sets: 4, reps: 12, kg: 10 },
+          { id: 'biceps-bayesian', sets: 3, reps: 12, kg: 14 },
+          { id: 'triceps-frances-polia', sets: 3, reps: 12, kg: 24 },
+        ]),
+      },
+      'LOWER-B': {
+        code: 'LOWER-B',
+        title: 'LOWER B',
+        subtitle: 'Inferiores Foco em Posterior e Glúteos',
+        exercises: buildExercisesFromCatalogIds('LOWER-B', [
+          { id: 'levantamento-terra-romeno', sets: 3, reps: 8, kg: 70 },
+          { id: 'agachamento-bulgaro', sets: 3, reps: 10, kg: 16 },
+          { id: 'elevacao-pelvica-barra', sets: 3, reps: 10, kg: 80 },
+          { id: 'cadeira-flexora', sets: 3, reps: 10, kg: 45 },
+          { id: 'cadeira-abdutora', sets: 3, reps: 15, kg: 50 },
+          { id: 'panturrilha-sentado', sets: 4, reps: 15, kg: 40 },
+        ]),
+      },
+    }),
+  },
+  {
+    id: 'abc-3x',
+    name: 'ABC Clássico (3x)',
+    description: 'Treino tradicional em 3 dias (Seg, Qua, Sex) ideal para rotina enxuta.',
+    schedule: {
+      '0': 'REST',
+      '1': 'A',
+      '2': 'REST',
+      '3': 'B',
+      '4': 'REST',
+      '5': 'C',
+      '6': 'REST',
+    },
+    workouts: ensureRestWorkout({
+      A: {
+        code: 'A',
+        title: 'TREINO A',
+        subtitle: 'Peito, Ombro e Tríceps',
+        exercises: buildExercisesFromCatalogIds('A', [
+          { id: 'supino-reto-halteres', sets: 3, reps: 10, kg: 26 },
+          { id: 'supino-inclinado-maquina', sets: 3, reps: 10, kg: 50 },
+          { id: 'cross-over', sets: 3, reps: 12, kg: 20 },
+          { id: 'desenvolvimento-maquina', sets: 3, reps: 10, kg: 35 },
+          { id: 'elevacao-lateral', sets: 3, reps: 12, kg: 10 },
+          { id: 'triceps-pulley', sets: 3, reps: 12, kg: 30 },
+        ]),
+      },
+      B: {
+        code: 'B',
+        title: 'TREINO B',
+        subtitle: 'Costas, Bíceps e Abdômen',
+        exercises: buildExercisesFromCatalogIds('B', [
+          { id: 'puxada-pronada', sets: 3, reps: 10, kg: 55 },
+          { id: 'remada-articulada-maquina', sets: 3, reps: 10, kg: 50 },
+          { id: 'pulldown-polia-corda', sets: 3, reps: 12, kg: 30 },
+          { id: 'crucifixo-inverso', sets: 3, reps: 12, kg: 10 },
+          { id: 'rosca-alternada-halteres', sets: 3, reps: 10, kg: 14 },
+          { id: 'abdominal-supra-polia', sets: 3, reps: 15, kg: 30 },
+        ]),
+      },
+      C: {
+        code: 'C',
+        title: 'TREINO C',
+        subtitle: 'Pernas e Panturrilha',
+        exercises: buildExercisesFromCatalogIds('C', [
+          { id: 'agachamento-hack', sets: 3, reps: 10, kg: 75 },
+          { id: 'leg-45', sets: 3, reps: 10, kg: 160 },
+          { id: 'cadeira-extensora', sets: 3, reps: 12, kg: 50 },
+          { id: 'stiff-halteres', sets: 3, reps: 10, kg: 22 },
+          { id: 'cadeira-flexora', sets: 3, reps: 10, kg: 45 },
+          { id: 'panturrilha-pe-leg45', sets: 4, reps: 15, kg: 80 },
+        ]),
+      },
+    }),
+  },
+  {
+    id: 'fullbody-3x',
+    name: 'Full Body (3x)',
+    description: 'Corpo inteiro em 3 sessões semanais (Seg, Qua, Sex) com alta frequência.',
+    schedule: {
+      '0': 'REST',
+      '1': 'FB-A',
+      '2': 'REST',
+      '3': 'FB-B',
+      '4': 'REST',
+      '5': 'FB-C',
+      '6': 'REST',
+    },
+    workouts: ensureRestWorkout({
+      'FB-A': {
+        code: 'FB-A',
+        title: 'FULL BODY A',
+        subtitle: 'Base Composta + Superiores e Inferiores',
+        exercises: buildExercisesFromCatalogIds('FB-A', [
+          { id: 'agachamento-livre-barra', sets: 3, reps: 8, kg: 75 },
+          { id: 'supino-reto-barra', sets: 3, reps: 8, kg: 60 },
+          { id: 'remada-curvada-barra', sets: 3, reps: 8, kg: 50 },
+          { id: 'elevacao-lateral', sets: 3, reps: 12, kg: 10 },
+          { id: 'panturrilha-em-pe-maquina', sets: 3, reps: 15, kg: 70 },
+        ]),
+      },
+      'FB-B': {
+        code: 'FB-B',
+        title: 'FULL BODY B',
+        subtitle: 'Cadeia Posterior + Puxada + Braços',
+        exercises: buildExercisesFromCatalogIds('FB-B', [
+          { id: 'levantamento-terra-romeno', sets: 3, reps: 8, kg: 70 },
+          { id: 'desenvolvimento-halteres', sets: 3, reps: 10, kg: 18 },
+          { id: 'puxada-neutra-aberta', sets: 3, reps: 10, kg: 55 },
+          { id: 'cadeira-extensora', sets: 3, reps: 12, kg: 50 },
+          { id: 'rosca-martelo-halteres', sets: 2, reps: 12, kg: 14 },
+          { id: 'triceps-corda-polia', sets: 2, reps: 12, kg: 25 },
+        ]),
+      },
+      'FB-C': {
+        code: 'FB-C',
+        title: 'FULL BODY C',
+        subtitle: 'Máquinas, Unilaterais e Core',
+        exercises: buildExercisesFromCatalogIds('FB-C', [
+          { id: 'leg-45', sets: 3, reps: 10, kg: 160 },
+          { id: 'supino-inclinado-halteres', sets: 3, reps: 10, kg: 24 },
+          { id: 'remada-baixa-neutra', sets: 3, reps: 10, kg: 55 },
+          { id: 'mesa-flexora', sets: 3, reps: 12, kg: 40 },
+          { id: 'elevacao-pelvica-maquina', sets: 3, reps: 12, kg: 70 },
+          { id: 'abdominal-supra-polia', sets: 3, reps: 15, kg: 30 },
+        ]),
+      },
+    }),
+  },
+];
+
+export function getOrderedWorkoutCodes(
+  workouts: WorkoutsMap,
+  includeRest = false
+): WorkoutCode[] {
+  const keys = Object.keys(workouts).filter((k) => k !== REST_CODE);
+  return includeRest ? [...keys, REST_CODE] : keys;
+}
+
+export function getAllWorkoutExercises(
+  workouts: WorkoutsMap
+): (ExerciseDefinition & { workoutCode: WorkoutCode })[] {
+  return getOrderedWorkoutCodes(workouts, false).flatMap((code) =>
+    (workouts[code]?.exercises ?? []).map((exercise) => ({
       ...exercise,
       workoutCode: code,
     }))
   );
+}
 
-export function getDefaultWeightsMap(): Record<string, number> {
+export const ALL_EXERCISES: (ExerciseDefinition & { workoutCode: WorkoutCode })[] =
+  getAllWorkoutExercises(DEFAULT_WORKOUTS);
+
+export function getDefaultWeightsFromWorkouts(
+  workouts: WorkoutsMap
+): Record<string, number> {
   const map: Record<string, number> = {};
-  for (const exercise of ALL_EXERCISES) {
+  for (const exercise of getAllWorkoutExercises(workouts)) {
     map[exercise.id] = exercise.defaultKg;
   }
   return map;
+}
+
+export function getDefaultWeightsMap(): Record<string, number> {
+  return getDefaultWeightsFromWorkouts(DEFAULT_WORKOUTS);
 }
 
 export function sanitizeNonNegativeNumber(
@@ -652,14 +1120,175 @@ export function formatKg(value: number | null): string {
 }
 
 export function isValidWorkoutCode(value: unknown): value is WorkoutCode {
-  return (
-    typeof value === 'string' &&
-    (WORKOUT_CODES as readonly string[]).includes(value)
-  );
+  return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 32;
 }
 
 export function isValidDateIso(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function sanitizeNullablePct(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = sanitizeNonNegativeNumber(value, -1);
+  if (num <= 0 || num > 1) return null;
+  return num;
+}
+
+export function validateAndSanitizeWorkouts(raw: unknown): WorkoutsMap | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const sanitized: WorkoutsMap = {};
+
+  for (const [rawCode, rawDef] of Object.entries(obj)) {
+    if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) {
+      continue;
+    }
+    const code = normalizeWorkoutCode(rawCode);
+    const def = rawDef as Record<string, unknown>;
+    const title =
+      typeof def.title === 'string' && def.title.trim()
+        ? def.title.trim()
+        : code === REST_CODE
+          ? 'DESCANSO'
+          : `TREINO ${code}`;
+    const subtitle =
+      typeof def.subtitle === 'string'
+        ? def.subtitle.trim()
+        : code === REST_CODE
+          ? 'Recuperação Ativa & Regeneração Muscular'
+          : 'Treino Personalizado';
+
+    const rawExercises = Array.isArray(def.exercises) ? def.exercises : [];
+    const exercises: ExerciseDefinition[] = [];
+    const seenIds = new Set<string>();
+
+    for (const rawEx of rawExercises) {
+      if (!rawEx || typeof rawEx !== 'object' || Array.isArray(rawEx)) {
+        continue;
+      }
+      const ex = rawEx as Record<string, unknown>;
+      const name =
+        typeof ex.name === 'string' && ex.name.trim() ? ex.name.trim() : '';
+      if (!name) continue;
+
+      const baseId =
+        typeof ex.id === 'string' && ex.id.trim()
+          ? ex.id.trim()
+          : `${slugifyText(code)}-${slugifyText(name)}`;
+      let uniqueId = baseId;
+      let idx = 2;
+      while (seenIds.has(uniqueId)) {
+        uniqueId = `${baseId}-${idx}`;
+        idx += 1;
+      }
+      seenIds.add(uniqueId);
+
+      const sets = Math.max(1, sanitizeNonNegativeNumber(ex.sets, 3, true));
+      const reps = Math.max(1, sanitizeNonNegativeNumber(ex.reps, 10, true));
+      const defaultKg = sanitizeNonNegativeNumber(ex.defaultKg, 20);
+      const warmupPct = sanitizeNullablePct(ex.warmupPct);
+      const prepPct = sanitizeNullablePct(ex.prepPct);
+
+      exercises.push({
+        id: uniqueId,
+        name,
+        muscleGroup:
+          typeof ex.muscleGroup === 'string' && ex.muscleGroup.trim()
+            ? ex.muscleGroup.trim()
+            : 'Geral',
+        warmupLabel:
+          typeof ex.warmupLabel === 'string' && ex.warmupLabel.trim()
+            ? ex.warmupLabel.trim()
+            : buildWarmupLabel(warmupPct),
+        warmupPct,
+        prepLabel:
+          typeof ex.prepLabel === 'string' && ex.prepLabel.trim()
+            ? ex.prepLabel.trim()
+            : buildPrepLabel(prepPct),
+        prepPct,
+        validLabel:
+          typeof ex.validLabel === 'string' && ex.validLabel.trim()
+            ? ex.validLabel.trim()
+            : buildValidLabel(sets, reps),
+        sets,
+        reps,
+        defaultKg,
+        catalogId:
+          typeof ex.catalogId === 'string' && ex.catalogId.trim()
+            ? ex.catalogId.trim()
+            : undefined,
+        equipment:
+          typeof ex.equipment === 'string' && ex.equipment.trim()
+            ? ex.equipment.trim()
+            : undefined,
+      });
+    }
+
+    sanitized[code] = {
+      code,
+      title,
+      subtitle,
+      exercises: code === REST_CODE ? [] : exercises,
+    };
+  }
+
+  if (Object.keys(sanitized).length === 0) {
+    return null;
+  }
+
+  return ensureRestWorkout(sanitized);
+}
+
+export function validateAndSanitizeCatalogItems(
+  raw: unknown
+): ExerciseCatalogItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ExerciseCatalogItem[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    const name =
+      typeof row.name === 'string' && row.name.trim() ? row.name.trim() : '';
+    if (!name) continue;
+
+    const id =
+      typeof row.id === 'string' && row.id.trim()
+        ? row.id.trim()
+        : `custom-${slugifyText(name)}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    items.push({
+      id,
+      name,
+      muscleGroup:
+        typeof row.muscleGroup === 'string' && row.muscleGroup.trim()
+          ? row.muscleGroup.trim()
+          : 'Geral',
+      equipment:
+        typeof row.equipment === 'string' && row.equipment.trim()
+          ? row.equipment.trim()
+          : 'Livre / Acessório',
+      defaultSets: Math.max(
+        1,
+        sanitizeNonNegativeNumber(row.defaultSets, 3, true)
+      ),
+      defaultReps: Math.max(
+        1,
+        sanitizeNonNegativeNumber(row.defaultReps, 10, true)
+      ),
+      defaultWarmupPct: sanitizeNullablePct(row.defaultWarmupPct),
+      defaultPrepPct: sanitizeNullablePct(row.defaultPrepPct),
+      isSystem: Boolean(row.isSystem),
+    });
+  }
+
+  return items;
 }
 
 export function validateAndSanitizeBackup(raw: unknown): {
@@ -672,6 +1301,21 @@ export function validateAndSanitizeBackup(raw: unknown): {
   }
 
   const obj = raw as Record<string, unknown>;
+
+  const sanitizedWorkouts = obj.workouts
+    ? validateAndSanitizeWorkouts(obj.workouts)
+    : null;
+  if (obj.workouts !== undefined && !sanitizedWorkouts) {
+    return {
+      valid: false,
+      error: 'Estrutura inválida: campo "workouts" malformado.',
+    };
+  }
+
+  const effectiveWorkouts = sanitizedWorkouts ?? DEFAULT_WORKOUTS;
+  const sanitizedCustomCatalog = validateAndSanitizeCatalogItems(
+    obj.customCatalog
+  );
 
   if (
     !obj.schedule ||
@@ -694,7 +1338,10 @@ export function validateAndSanitizeBackup(raw: unknown): {
         error: `Agenda inválida no dia ${day.full} (chave "${day.key}").`,
       };
     }
-    sanitizedSchedule[day.key] = val;
+    const normalized = normalizeWorkoutCode(val);
+    sanitizedSchedule[day.key] = effectiveWorkouts[normalized]
+      ? normalized
+      : REST_CODE;
   }
 
   if (
@@ -709,7 +1356,8 @@ export function validateAndSanitizeBackup(raw: unknown): {
   }
 
   const rawWeights = obj.weights as Record<string, unknown>;
-  const sanitizedWeights: Record<string, number> = getDefaultWeightsMap();
+  const sanitizedWeights: Record<string, number> =
+    getDefaultWeightsFromWorkouts(effectiveWorkouts);
   for (const [exerciseId, val] of Object.entries(rawWeights)) {
     sanitizedWeights[exerciseId] = sanitizeNonNegativeNumber(
       val,
@@ -739,13 +1387,14 @@ export function validateAndSanitizeBackup(raw: unknown): {
     ) {
       return {
         valid: false,
-        error: 'Registro em "attendanceLogs" possui data, treino ou status inválido.',
+        error:
+          'Registro em "attendanceLogs" possui data, treino ou status inválido.',
       };
     }
     sanitizedAttendance.push({
       id: typeof row.id === 'string' ? row.id : undefined,
       log_date: row.log_date,
-      workout_code: row.workout_code,
+      workout_code: normalizeWorkoutCode(row.workout_code),
       status: row.status,
       notes: typeof row.notes === 'string' ? row.notes : null,
       tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
@@ -775,7 +1424,8 @@ export function validateAndSanitizeBackup(raw: unknown): {
     ) {
       return {
         valid: false,
-        error: 'Registro em "exerciseLogs" possui campos obrigatórios inválidos.',
+        error:
+          'Registro em "exerciseLogs" possui campos obrigatórios inválidos.',
       };
     }
     const workWeight = sanitizeNonNegativeNumber(row.work_weight_kg, 0);
@@ -785,7 +1435,7 @@ export function validateAndSanitizeBackup(raw: unknown): {
     sanitizedExercises.push({
       id: typeof row.id === 'string' ? row.id : undefined,
       log_date: row.log_date,
-      workout_code: row.workout_code,
+      workout_code: normalizeWorkoutCode(row.workout_code),
       exercise_id: row.exercise_id,
       exercise_name: row.exercise_name,
       muscle_group: row.muscle_group,
@@ -800,12 +1450,15 @@ export function validateAndSanitizeBackup(raw: unknown): {
   return {
     valid: true,
     data: {
-      version: typeof obj.version === 'string' ? obj.version : '1.0',
+      version: typeof obj.version === 'string' ? obj.version : '2.0',
       exportedAt:
         typeof obj.exportedAt === 'string'
           ? obj.exportedAt
           : new Date().toISOString(),
       schedule: sanitizedSchedule,
+      workouts: sanitizedWorkouts ?? undefined,
+      customCatalog:
+        sanitizedCustomCatalog.length > 0 ? sanitizedCustomCatalog : undefined,
       weights: sanitizedWeights,
       attendanceLogs: sanitizedAttendance,
       exerciseLogs: sanitizedExercises,
