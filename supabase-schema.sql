@@ -10,7 +10,7 @@ create table if not exists public.user_schedules (
   updated_at timestamptz default now()
 );
 
--- 2. Treinos personalizados por usuário (divisões, títulos, exercícios e percentuais)
+-- 2. Treinos semanais personalizados por usuário (planos semanais, divisões, descansos e cargas)
 create table if not exists public.user_workouts (
   user_id uuid references auth.users on delete cascade primary key,
   workouts_map jsonb not null,

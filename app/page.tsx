@@ -17,6 +17,7 @@ import {
   Activity,
   BarChart3,
   Calendar,
+  CalendarDays,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -32,7 +33,6 @@ import {
   FileText,
   Flame,
   History,
-  Layers,
   LogOut,
   Moon,
   Pause,
@@ -61,21 +61,29 @@ import {
   type BackupPayload,
   DAYS_OF_WEEK,
   DEFAULT_SCHEDULE,
+  DEFAULT_WEEKLY_PLAN_ID,
   DEFAULT_WORKOUTS,
   type DayOfWeekKey,
   type ExerciseLog,
   REST_CODE,
   type ScheduleMap,
+  WEEK_DAYS_MON_FIRST,
+  type WeeklyPlan,
+  type WeeklyPlansState,
   type WorkoutCode,
   type WorkoutsMap,
   calcPercentageKg,
   cloneWorkoutsMap,
+  createDefaultWeeklyPlan,
   ensureRestWorkout,
   formatKg,
+  generateUniquePlanId,
   getAllWorkoutExercises,
   getDefaultWeightsFromWorkouts,
   getOrderedWorkoutCodes,
+  parseWeeklyPlansEnvelope,
   sanitizeNonNegativeNumber,
+  sanitizeRestSeconds,
   validateAndSanitizeBackup,
   validateAndSanitizeCatalogItems,
   validateAndSanitizeWorkouts,
@@ -128,6 +136,7 @@ const LS_KEYS = {
   THEME: 'fithub_mono_theme_v1',
   SCHEDULE: 'fithub_mono_schedule_v1',
   WORKOUTS: 'fithub_mono_workouts_v2',
+  WEEKLY_PLANS: 'fithub_mono_weekly_plans_v3',
   CUSTOM_CATALOG: 'fithub_mono_custom_catalog_v1',
   WEIGHTS: 'fithub_mono_weights_v1',
   REPS: 'fithub_mono_reps_v1',
@@ -232,20 +241,32 @@ export default function FitHubMonoPage() {
 
   // Estado principal do app
   const [activeTab, setActiveTab] = useState<ActiveTab>('daily');
-  const [builderInitialCode, setBuilderInitialCode] = useState<
-    string | undefined
-  >(undefined);
+  const [builderInitialDayKey, setBuilderInitialDayKey] =
+    useState<DayOfWeekKey>('1');
   const [builderMountKey, setBuilderMountKey] = useState(0);
 
   const [selectedDate, setSelectedDate] = useState<string>('2026-01-01');
-  const [schedule, setSchedule] = useState<ScheduleMap>(DEFAULT_SCHEDULE);
-  const [workouts, setWorkouts] = useState<WorkoutsMap>(() =>
-    cloneWorkoutsMap(DEFAULT_WORKOUTS)
+  const [weeklyPlans, setWeeklyPlans] = useState<WeeklyPlan[]>(() => [
+    createDefaultWeeklyPlan(),
+  ]);
+  const [activePlanId, setActivePlanId] = useState<string>(
+    DEFAULT_WEEKLY_PLAN_ID
   );
   const [customCatalog, setCustomCatalog] = useState<ExerciseCatalogItem[]>([]);
   const [cloudSystemCatalog, setCloudSystemCatalog] = useState<
     ExerciseCatalogItem[]
   >([]);
+
+  const activePlan = useMemo(
+    () =>
+      weeklyPlans.find((p) => p.id === activePlanId) ??
+      weeklyPlans[0] ??
+      createDefaultWeeklyPlan(),
+    [weeklyPlans, activePlanId]
+  );
+
+  const schedule = activePlan.schedule;
+  const workouts = activePlan.workouts;
 
   const [weights, setWeights] = useState<Record<string, number>>(() =>
     getDefaultWeightsFromWorkouts(DEFAULT_WORKOUTS)
@@ -304,40 +325,38 @@ export default function FitHubMonoPage() {
     [workouts]
   );
 
-  // Helpers de sincronização Cloud
-  const syncScheduleToCloud = useCallback(
-    async (nextSchedule: ScheduleMap) => {
+  const syncWeeklyPlansToCloud = useCallback(
+    async (nextPlans: WeeklyPlan[], nextActiveId: string) => {
       if (!user || accessMode !== 'cloud' || !supabase) return;
       setSyncingCloud(true);
       try {
-        await supabase.from('user_schedules').upsert(
-          {
-            user_id: user.id,
-            schedule_map: nextSchedule,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'user_id' }
-        );
-      } finally {
-        setSyncingCloud(false);
-      }
-    },
-    [user, accessMode]
-  );
-
-  const syncWorkoutsToCloud = useCallback(
-    async (nextWorkouts: WorkoutsMap) => {
-      if (!user || accessMode !== 'cloud' || !supabase) return;
-      setSyncingCloud(true);
-      try {
-        await supabase.from('user_workouts').upsert(
-          {
-            user_id: user.id,
-            workouts_map: nextWorkouts,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'user_id' }
-        );
+        const envelope: WeeklyPlansState = {
+          version: 3,
+          activePlanId: nextActiveId,
+          plans: nextPlans,
+        };
+        const targetPlan =
+          nextPlans.find((p) => p.id === nextActiveId) ?? nextPlans[0];
+        await Promise.all([
+          supabase.from('user_workouts').upsert(
+            {
+              user_id: user.id,
+              workouts_map: envelope,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'user_id' }
+          ),
+          targetPlan
+            ? supabase.from('user_schedules').upsert(
+                {
+                  user_id: user.id,
+                  schedule_map: targetPlan.schedule,
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: 'user_id' }
+              )
+            : Promise.resolve(),
+        ]);
       } catch {
         // Fallback silencioso se a tabela user_workouts ainda não existir no Supabase
       } finally {
@@ -406,20 +425,45 @@ export default function FitHubMonoPage() {
             .order('log_date', { ascending: true }),
         ]);
 
-      let activeWorkoutsSnapshot: WorkoutsMap | null = null;
+      let parsedCloudPlans = false;
+      const cloudScheduleFallback = schedRes.data?.schedule_map as
+        | ScheduleMap
+        | undefined;
       if (!workoutsRes.error && workoutsRes.data?.workouts_map) {
-        const sanitized = validateAndSanitizeWorkouts(
-          workoutsRes.data.workouts_map
+        const envelope = parseWeeklyPlansEnvelope(
+          workoutsRes.data.workouts_map,
+          cloudScheduleFallback
         );
-        if (sanitized) {
-          activeWorkoutsSnapshot = sanitized;
-          setWorkouts(sanitized);
-          const defaults = getDefaultWeightsFromWorkouts(sanitized);
-          setWeights((prev) => ({ ...defaults, ...prev }));
+        if (envelope) {
+          parsedCloudPlans = true;
+          setWeeklyPlans(envelope.plans);
+          setActivePlanId(envelope.activePlanId);
+          const allDefaults: Record<string, number> = {};
+          for (const plan of envelope.plans) {
+            Object.assign(
+              allDefaults,
+              getDefaultWeightsFromWorkouts(plan.workouts)
+            );
+          }
+          setWeights((prev) => ({ ...allDefaults, ...prev }));
         }
       }
 
-      if (!catalogRes.error && Array.isArray(catalogRes.data) && catalogRes.data.length > 0) {
+      if (!parsedCloudPlans && cloudScheduleFallback) {
+        setWeeklyPlans((prev) =>
+          prev.map((p, idx) =>
+            idx === 0
+              ? { ...p, schedule: { ...p.schedule, ...cloudScheduleFallback } }
+              : p
+          )
+        );
+      }
+
+      if (
+        !catalogRes.error &&
+        Array.isArray(catalogRes.data) &&
+        catalogRes.data.length > 0
+      ) {
         const mappedCatalog: ExerciseCatalogItem[] = catalogRes.data.map(
           (row) => ({
             id: String(row.id),
@@ -447,14 +491,6 @@ export default function FitHubMonoPage() {
         if (userRows.length > 0) {
           setCustomCatalog((prev) => mergeCatalogs(prev, userRows));
         }
-      }
-
-      if (schedRes.data?.schedule_map) {
-        const rawSched = schedRes.data.schedule_map as ScheduleMap;
-        setSchedule((prev) => ({
-          ...(activeWorkoutsSnapshot ? DEFAULT_SCHEDULE : prev),
-          ...rawSched,
-        }));
       }
 
       if (Array.isArray(attRes.data) && attRes.data.length > 0) {
@@ -516,13 +552,43 @@ export default function FitHubMonoPage() {
       }
 
       const savedMode = localStorage.getItem(LS_KEYS.ACCESS_MODE);
-      const rawWorkouts = safeJsonParse<unknown>(
-        localStorage.getItem(LS_KEYS.WORKOUTS),
+
+      const savedSchedule = safeJsonParse<ScheduleMap>(
+        localStorage.getItem(LS_KEYS.SCHEDULE),
+        DEFAULT_SCHEDULE
+      );
+
+      const rawWeeklyPlans = safeJsonParse<unknown>(
+        localStorage.getItem(LS_KEYS.WEEKLY_PLANS),
         null
       );
-      const loadedWorkouts =
-        validateAndSanitizeWorkouts(rawWorkouts) ??
-        cloneWorkoutsMap(DEFAULT_WORKOUTS);
+      const parsedEnvelope = parseWeeklyPlansEnvelope(
+        rawWeeklyPlans,
+        savedSchedule
+      );
+
+      let loadedPlans: WeeklyPlan[];
+      let loadedActivePlanId: string;
+
+      if (parsedEnvelope) {
+        loadedPlans = parsedEnvelope.plans;
+        loadedActivePlanId = parsedEnvelope.activePlanId;
+      } else {
+        const rawWorkouts = safeJsonParse<unknown>(
+          localStorage.getItem(LS_KEYS.WORKOUTS),
+          null
+        );
+        const legacyWorkouts =
+          validateAndSanitizeWorkouts(rawWorkouts) ??
+          cloneWorkoutsMap(DEFAULT_WORKOUTS);
+        const migratedPlan: WeeklyPlan = {
+          ...createDefaultWeeklyPlan(),
+          schedule: { ...DEFAULT_SCHEDULE, ...savedSchedule },
+          workouts: legacyWorkouts,
+        };
+        loadedPlans = [migratedPlan];
+        loadedActivePlanId = migratedPlan.id;
+      }
 
       const savedCustomCatalog = validateAndSanitizeCatalogItems(
         safeJsonParse<unknown>(
@@ -531,10 +597,6 @@ export default function FitHubMonoPage() {
         )
       );
 
-      const savedSchedule = safeJsonParse<ScheduleMap>(
-        localStorage.getItem(LS_KEYS.SCHEDULE),
-        DEFAULT_SCHEDULE
-      );
       const savedWeights = safeJsonParse<Record<string, number>>(
         localStorage.getItem(LS_KEYS.WEIGHTS),
         {}
@@ -555,8 +617,13 @@ export default function FitHubMonoPage() {
         []
       );
 
-      const sanitizedWeights: Record<string, number> =
-        getDefaultWeightsFromWorkouts(loadedWorkouts);
+      const sanitizedWeights: Record<string, number> = {};
+      for (const plan of loadedPlans) {
+        Object.assign(
+          sanitizedWeights,
+          getDefaultWeightsFromWorkouts(plan.workouts)
+        );
+      }
       for (const [k, v] of Object.entries(savedWeights)) {
         sanitizedWeights[k] = sanitizeNonNegativeNumber(
           v,
@@ -564,9 +631,9 @@ export default function FitHubMonoPage() {
         );
       }
 
-      setWorkouts(loadedWorkouts);
+      setWeeklyPlans(loadedPlans);
+      setActivePlanId(loadedActivePlanId);
       setCustomCatalog(savedCustomCatalog);
-      setSchedule({ ...DEFAULT_SCHEDULE, ...savedSchedule });
       setWeights(sanitizedWeights);
       setRepsMap(savedReps);
       setCompletedByDate(savedCompleted);
@@ -650,18 +717,20 @@ export default function FitHubMonoPage() {
   // Persistência local automática
   useEffect(() => {
     if (!hydrated) return;
+    const envelope: WeeklyPlansState = {
+      version: 3,
+      activePlanId,
+      plans: weeklyPlans,
+    };
+    localStorage.setItem(LS_KEYS.WEEKLY_PLANS, JSON.stringify(envelope));
     localStorage.setItem(LS_KEYS.WORKOUTS, JSON.stringify(workouts));
-  }, [workouts, hydrated]);
+    localStorage.setItem(LS_KEYS.SCHEDULE, JSON.stringify(schedule));
+  }, [weeklyPlans, activePlanId, workouts, schedule, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
     localStorage.setItem(LS_KEYS.CUSTOM_CATALOG, JSON.stringify(customCatalog));
   }, [customCatalog, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.SCHEDULE, JSON.stringify(schedule));
-  }, [schedule, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -806,46 +875,62 @@ export default function FitHubMonoPage() {
     setAccessMode('pending');
   };
 
-  // Navegação rápida para o Builder
-  const openBuilderForCode = (code?: string) => {
-    const target =
-      code && code !== REST_CODE && workouts[code]
-        ? code
-        : orderedWorkoutCodes[0];
-    setBuilderInitialCode(target);
+  // Navegação rápida para o Treino Semanal
+  const openBuilderForDay = (dayKey?: DayOfWeekKey) => {
+    setBuilderInitialDayKey(dayKey ?? selectedDayKey);
     setBuilderMountKey((k) => k + 1);
     setActiveTab('builder');
   };
 
-  // Handlers de Personalização de Treinos & Catálogo
-  const handleUpdateWorkouts = (
-    nextWorkouts: WorkoutsMap,
+  // Handlers de Planos Semanais & Catálogo
+  const handleSelectActivePlan = (planId: string) => {
+    if (!weeklyPlans.some((p) => p.id === planId)) return;
+    setActivePlanId(planId);
+    void syncWeeklyPlansToCloud(weeklyPlans, planId);
+  };
+
+  const handleUpdatePlan = (
+    updatedPlan: WeeklyPlan,
     updatedWeights?: Record<string, number>
   ) => {
-    const normalized = ensureRestWorkout(nextWorkouts);
-    setWorkouts(normalized);
+    const normalizedPlan: WeeklyPlan = {
+      ...updatedPlan,
+      workouts: ensureRestWorkout(updatedPlan.workouts),
+    };
+    const nextPlans = weeklyPlans.map((p) =>
+      p.id === normalizedPlan.id ? normalizedPlan : p
+    );
+    setWeeklyPlans(nextPlans);
     if (updatedWeights) {
       setWeights(updatedWeights);
     }
-    void syncWorkoutsToCloud(normalized);
+    void syncWeeklyPlansToCloud(nextPlans, activePlanId);
   };
 
-  const handleUpdateSchedule = (nextSchedule: ScheduleMap) => {
-    setSchedule(nextSchedule);
-    void syncScheduleToCloud(nextSchedule);
+  const handleCreatePlan = (newPlan: WeeklyPlan, activate: boolean) => {
+    const normalizedPlan: WeeklyPlan = {
+      ...newPlan,
+      workouts: ensureRestWorkout(newPlan.workouts),
+    };
+    const nextPlans = [...weeklyPlans, normalizedPlan];
+    const nextActive = activate ? normalizedPlan.id : activePlanId;
+    setWeeklyPlans(nextPlans);
+    if (activate) {
+      setActivePlanId(normalizedPlan.id);
+    }
+    const defaults = getDefaultWeightsFromWorkouts(normalizedPlan.workouts);
+    setWeights((prev) => ({ ...defaults, ...prev }));
+    void syncWeeklyPlansToCloud(nextPlans, nextActive);
   };
 
-  const handleApplyPreset = (
-    presetWorkouts: WorkoutsMap,
-    presetSchedule: ScheduleMap
-  ) => {
-    const normalized = ensureRestWorkout(presetWorkouts);
-    setWorkouts(normalized);
-    setSchedule(presetSchedule);
-    const defaultW = getDefaultWeightsFromWorkouts(normalized);
-    setWeights((prev) => ({ ...defaultW, ...prev }));
-    void syncWorkoutsToCloud(normalized);
-    void syncScheduleToCloud(presetSchedule);
+  const handleDeletePlan = (planId: string) => {
+    if (weeklyPlans.length <= 1) return;
+    const nextPlans = weeklyPlans.filter((p) => p.id !== planId);
+    const nextActive =
+      activePlanId === planId ? nextPlans[0].id : activePlanId;
+    setWeeklyPlans(nextPlans);
+    setActivePlanId(nextActive);
+    void syncWeeklyPlansToCloud(nextPlans, nextActive);
   };
 
   const handleCreateCustomCatalogExercise = (item: ExerciseCatalogItem) => {
@@ -855,9 +940,65 @@ export default function FitHubMonoPage() {
 
   const handleApplyWorkoutImport = (
     result: WorkoutImportResult,
-    mode: 'replace' | 'merge'
+    mode: 'new-plan' | 'replace' | 'merge',
+    newPlanName?: string
   ) => {
     const hasWorkouts = Object.keys(result.workouts).length > 0;
+
+    if (mode === 'new-plan') {
+      const nextWorkouts = hasWorkouts
+        ? ensureRestWorkout(cloneWorkoutsMap(result.workouts))
+        : cloneWorkoutsMap(activePlan.workouts);
+      const nextSchedule: ScheduleMap = {
+        '0': REST_CODE,
+        '1': REST_CODE,
+        '2': REST_CODE,
+        '3': REST_CODE,
+        '4': REST_CODE,
+        '5': REST_CODE,
+        '6': REST_CODE,
+      };
+      if (Object.keys(result.scheduleOverrides).length > 0) {
+        for (const day of DAYS_OF_WEEK) {
+          const overrideCode = result.scheduleOverrides[day.key];
+          if (
+            overrideCode &&
+            (overrideCode === REST_CODE || nextWorkouts[overrideCode])
+          ) {
+            nextSchedule[day.key] = overrideCode;
+          }
+        }
+      } else {
+        const importedCodes = getOrderedWorkoutCodes(nextWorkouts, false);
+        WEEK_DAYS_MON_FIRST.forEach((day, idx) => {
+          if (importedCodes[idx]) {
+            nextSchedule[day.key] = importedCodes[idx];
+          }
+        });
+      }
+
+      const existingIds = new Set(weeklyPlans.map((p) => p.id));
+      const cleanName =
+        (newPlanName ?? result.planName ?? 'Treino Importado').trim() ||
+        'Treino Importado';
+      const createdPlan: WeeklyPlan = {
+        id: generateUniquePlanId(cleanName, existingIds),
+        name: cleanName,
+        description: `Importado via ${result.format.toUpperCase()} (${result.totalWorkouts} divisões)`,
+        schedule: nextSchedule,
+        workouts: nextWorkouts,
+        createdAt: new Date().toISOString(),
+      };
+      const nextPlans = [...weeklyPlans, createdPlan];
+      setWeeklyPlans(nextPlans);
+      setActivePlanId(createdPlan.id);
+      setWeights((prev) => ({
+        ...prev,
+        ...result.weightsOverrides,
+      }));
+      void syncWeeklyPlansToCloud(nextPlans, createdPlan.id);
+      return;
+    }
 
     const nextWorkouts: WorkoutsMap =
       mode === 'replace' && hasWorkouts
@@ -871,7 +1012,10 @@ export default function FitHubMonoPage() {
     if (mode === 'replace') {
       for (const day of DAYS_OF_WEEK) {
         const overrideCode = result.scheduleOverrides[day.key];
-        if (overrideCode && (overrideCode === REST_CODE || nextWorkouts[overrideCode])) {
+        if (
+          overrideCode &&
+          (overrideCode === REST_CODE || nextWorkouts[overrideCode])
+        ) {
           nextSchedule[day.key] = overrideCode;
         } else if (!nextWorkouts[nextSchedule[day.key]]) {
           nextSchedule[day.key] = REST_CODE;
@@ -880,22 +1024,29 @@ export default function FitHubMonoPage() {
     } else {
       for (const day of DAYS_OF_WEEK) {
         const overrideCode = result.scheduleOverrides[day.key];
-        if (overrideCode && (overrideCode === REST_CODE || nextWorkouts[overrideCode])) {
+        if (
+          overrideCode &&
+          (overrideCode === REST_CODE || nextWorkouts[overrideCode])
+        ) {
           nextSchedule[day.key] = overrideCode;
         }
       }
     }
 
-    const nextWeights = {
-      ...weights,
-      ...result.weightsOverrides,
+    const updatedPlan: WeeklyPlan = {
+      ...activePlan,
+      workouts: nextWorkouts,
+      schedule: nextSchedule,
     };
-
-    setWorkouts(nextWorkouts);
-    setSchedule(nextSchedule);
-    setWeights(nextWeights);
-    void syncWorkoutsToCloud(nextWorkouts);
-    void syncScheduleToCloud(nextSchedule);
+    const nextPlans = weeklyPlans.map((p) =>
+      p.id === activePlan.id ? updatedPlan : p
+    );
+    setWeeklyPlans(nextPlans);
+    setWeights((prev) => ({
+      ...prev,
+      ...result.weightsOverrides,
+    }));
+    void syncWeeklyPlansToCloud(nextPlans, activePlan.id);
   };
 
   // Handlers de Treino Diário
@@ -909,16 +1060,23 @@ export default function FitHubMonoPage() {
     setRepsMap((prev) => ({ ...prev, [exerciseId]: clean }));
   };
 
-  const handleToggleExerciseDone = (exerciseId: string) => {
-    setCompletedByDate((prev) => {
-      const currentForDay = prev[selectedDate] ?? {};
-      const nextVal = !currentForDay[exerciseId];
-      if (nextVal && !timerRunning) {
-        setTimerSeconds(90);
-        setTimerInitial(90);
+  const handleToggleExerciseDone = (
+    exerciseId: string,
+    restSeconds?: number
+  ) => {
+    const currentlyDone = Boolean(completedByDate[selectedDate]?.[exerciseId]);
+    const nextVal = !currentlyDone;
+    if (nextVal && !timerRunning) {
+      const targetRest = sanitizeRestSeconds(restSeconds, 90);
+      if (targetRest > 0) {
+        setTimerSeconds(targetRest);
+        setTimerInitial(targetRest);
         setTimerOpen(true);
         setTimerRunning(true);
       }
+    }
+    setCompletedByDate((prev) => {
+      const currentForDay = prev[selectedDate] ?? {};
       return {
         ...prev,
         [selectedDate]: {
@@ -1057,8 +1215,11 @@ export default function FitHubMonoPage() {
 
   // Configuração Semanal na aba Config
   const handleScheduleChange = (dayKey: DayOfWeekKey, code: WorkoutCode) => {
-    const updated: ScheduleMap = { ...schedule, [dayKey]: code };
-    handleUpdateSchedule(updated);
+    const updatedSchedule: ScheduleMap = { ...schedule, [dayKey]: code };
+    handleUpdatePlan({
+      ...activePlan,
+      schedule: updatedSchedule,
+    });
   };
 
   const chartTheme = useMemo(
@@ -1294,17 +1455,27 @@ export default function FitHubMonoPage() {
         schedule,
         weights,
         formatDateBr(todayIso),
-        effectiveNotionFilter
+        effectiveNotionFilter,
+        activePlan.name
       ),
-    [workouts, schedule, weights, todayIso, effectiveNotionFilter]
+    [
+      workouts,
+      schedule,
+      weights,
+      todayIso,
+      effectiveNotionFilter,
+      activePlan.name,
+    ]
   );
 
   const handleExportJson = () => {
     const payload: BackupPayload = {
-      version: '2.0',
+      version: '3.0',
       exportedAt: new Date().toISOString(),
       schedule,
       workouts,
+      weeklyPlans,
+      activePlanId: activePlan.id,
       customCatalog,
       weights,
       attendanceLogs,
@@ -1336,17 +1507,37 @@ export default function FitHubMonoPage() {
         return;
       }
 
-      if (result.data.workouts) {
-        setWorkouts(ensureRestWorkout(result.data.workouts));
-        void syncWorkoutsToCloud(ensureRestWorkout(result.data.workouts));
+      let nextPlansSnapshot = weeklyPlans;
+      let nextActiveIdSnapshot = activePlan.id;
+
+      if (result.data.weeklyPlans && result.data.weeklyPlans.length > 0) {
+        nextPlansSnapshot = result.data.weeklyPlans;
+        nextActiveIdSnapshot =
+          result.data.activePlanId ?? result.data.weeklyPlans[0].id;
+      } else {
+        const importedWorkouts = result.data.workouts
+          ? ensureRestWorkout(result.data.workouts)
+          : cloneWorkoutsMap(activePlan.workouts);
+        const updatedPlan: WeeklyPlan = {
+          ...activePlan,
+          workouts: importedWorkouts,
+          schedule: result.data.schedule,
+        };
+        nextPlansSnapshot = weeklyPlans.map((p) =>
+          p.id === activePlan.id ? updatedPlan : p
+        );
       }
+
+      setWeeklyPlans(nextPlansSnapshot);
+      setActivePlanId(nextActiveIdSnapshot);
+      void syncWeeklyPlansToCloud(nextPlansSnapshot, nextActiveIdSnapshot);
+
       if (result.data.customCatalog) {
         setCustomCatalog((prev) =>
           mergeCatalogs(prev, result.data?.customCatalog ?? [])
         );
       }
 
-      setSchedule(result.data.schedule);
       setWeights(result.data.weights);
       setAttendanceLogs(result.data.attendanceLogs);
       setExerciseLogs(result.data.exerciseLogs);
@@ -1354,14 +1545,6 @@ export default function FitHubMonoPage() {
       if (user && accessMode === 'cloud' && supabase) {
         setSyncingCloud(true);
         try {
-          await supabase.from('user_schedules').upsert(
-            {
-              user_id: user.id,
-              schedule_map: result.data.schedule,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'user_id' }
-          );
           if (result.data.attendanceLogs.length > 0) {
             await supabase.from('attendance_logs').upsert(
               result.data.attendanceLogs.map((a) => ({
@@ -1692,15 +1875,15 @@ export default function FitHubMonoPage() {
 
             <button
               type="button"
-              onClick={() => openBuilderForCode(activeWorkoutCode)}
+              onClick={() => openBuilderForDay(selectedDayKey)}
               className={`py-2 px-3 rounded-lg text-xs font-medium transition-colors flex items-center justify-center gap-2 ${
                 activeTab === 'builder'
                   ? 'bg-white text-black'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              <Layers className="w-3.5 h-3.5" />
-              <span>Meus Treinos</span>
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Treino Semanal</span>
             </button>
 
             <button
@@ -1736,14 +1919,40 @@ export default function FitHubMonoPage() {
         {/* ================= ABA 1: TREINO DIÁRIO, PRESENÇA E CARGAS ================= */}
         {activeTab === 'daily' && (
           <section className="space-y-5">
-            {/* Barra Semanal DOM a SÁB + Navegação de Data */}
+            {/* Barra Semanal DOM a SÁB + Plano Semanal Ativo + Navegação de Data */}
             <div className="border border-zinc-800 bg-zinc-950 rounded-xl p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Calendar className="w-4 h-4 text-zinc-400" />
                   <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">
-                    Semana Selecionada
+                    Treino Semanal:
                   </span>
+                  {weeklyPlans.length > 1 ? (
+                    <select
+                      aria-label="Selecionar treino semanal ativo"
+                      value={activePlan.id}
+                      onChange={(e) => handleSelectActivePlan(e.target.value)}
+                      className="bg-black border border-zinc-700 rounded-lg px-2.5 py-1 font-mono text-xs font-semibold text-white focus:outline-none focus:border-white"
+                    >
+                      {weeklyPlans.map((plan) => (
+                        <option key={plan.id} value={plan.id}>
+                          {plan.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded border border-zinc-800 bg-black text-white">
+                      {activePlan.name}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openBuilderForDay(selectedDayKey)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 bg-black font-mono text-[11px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
+                  >
+                    <CalendarDays className="w-3 h-3" />
+                    Gerenciar Semanal
+                  </button>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1878,11 +2087,11 @@ export default function FitHubMonoPage() {
                     )}
                     <button
                       type="button"
-                      onClick={() => openBuilderForCode(activeWorkout.code)}
+                      onClick={() => openBuilderForDay(selectedDayKey)}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-800 bg-black font-mono text-[11px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
                     >
                       <Pencil className="w-3 h-3" />
-                      Editar Ficha
+                      Editar no Semanal
                     </button>
                   </div>
                   <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
@@ -1963,18 +2172,19 @@ export default function FitHubMonoPage() {
                   Dia de Descanso Programado (REST)
                 </h3>
                 <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                  Recuperação neural e muscular. Você pode personalizar a
-                  divisão semanal em &ldquo;Meus Treinos&rdquo; ou importar uma
-                  ficha completa em &ldquo;Importar &amp; Exportar&rdquo;.
+                  Recuperação neural e muscular dentro de &ldquo;
+                  {activePlan.name}&rdquo;. Você pode editar a semana em
+                  &ldquo;Treino Semanal&rdquo; ou importar outra ficha em
+                  &ldquo;Importar &amp; Exportar&rdquo;.
                 </p>
                 <div className="pt-2">
                   <button
                     type="button"
-                    onClick={() => openBuilderForCode()}
+                    onClick={() => openBuilderForDay(selectedDayKey)}
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-zinc-700 bg-zinc-900 text-xs font-medium text-white hover:border-white transition-colors"
                   >
-                    <Layers className="w-3.5 h-3.5" />
-                    Personalizar Semana / Treinos
+                    <CalendarDays className="w-3.5 h-3.5" />
+                    Editar no Treino Semanal
                   </button>
                 </div>
               </div>
@@ -1987,13 +2197,13 @@ export default function FitHubMonoPage() {
                   O treino {activeWorkout.code} ainda não tem exercícios
                 </h3>
                 <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                  Escolha exercícios prontos da base em &ldquo;Meus
-                  Treinos&rdquo; ou importe uma ficha via Markdown/CSV.
+                  Escolha exercícios prontos da base dentro do &ldquo;Treino
+                  Semanal&rdquo; ou importe uma ficha via Markdown/CSV.
                 </p>
                 <div className="pt-2 flex flex-wrap justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => openBuilderForCode(activeWorkout.code)}
+                    onClick={() => openBuilderForDay(selectedDayKey)}
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white text-black text-xs font-medium hover:bg-zinc-200 transition-colors"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -2052,7 +2262,12 @@ export default function FitHubMonoPage() {
                             <td className="py-3.5 px-4 text-center">
                               <button
                                 type="button"
-                                onClick={() => handleToggleExerciseDone(ex.id)}
+                                onClick={() =>
+                                  handleToggleExerciseDone(
+                                    ex.id,
+                                    ex.restSeconds
+                                  )
+                                }
                                 aria-label={`Marcar ${ex.name} como concluído`}
                                 className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition-colors ${
                                   isChecked
@@ -2074,8 +2289,21 @@ export default function FitHubMonoPage() {
                               >
                                 {ex.name}
                               </div>
-                              <div className="font-mono text-[11px] text-zinc-500 mt-0.5">
-                                {ex.muscleGroup}
+                              <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-500 mt-0.5">
+                                <span>{ex.muscleGroup}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    startTimerPreset(
+                                      sanitizeRestSeconds(ex.restSeconds, 90)
+                                    )
+                                  }
+                                  title="Iniciar cronômetro de descanso deste exercício"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border border-zinc-800 bg-black text-[10px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
+                                >
+                                  <Timer className="w-2.5 h-2.5" />
+                                  {sanitizeRestSeconds(ex.restSeconds, 90)}s
+                                </button>
                               </div>
                             </td>
 
@@ -2176,19 +2404,20 @@ export default function FitHubMonoPage() {
           </section>
         )}
 
-        {/* ================= ABA 2: MEUS TREINOS (CONSTRUTOR + BANCO DE EXERCÍCIOS) ================= */}
+        {/* ================= ABA 2: TREINO SEMANAL (PLANOS, DIAS, DESCANSO, CARGAS & BANCO DE EXERCÍCIOS) ================= */}
         {activeTab === 'builder' && (
           <section>
             <WorkoutBuilder
               key={builderMountKey}
-              workouts={workouts}
-              schedule={schedule}
+              plans={weeklyPlans}
+              activePlanId={activePlan.id}
               weights={weights}
               catalog={fullCatalog}
-              initialSelectedCode={builderInitialCode}
-              onUpdateWorkouts={handleUpdateWorkouts}
-              onUpdateSchedule={handleUpdateSchedule}
-              onApplyPreset={handleApplyPreset}
+              initialSelectedDayKey={builderInitialDayKey}
+              onSelectActivePlan={handleSelectActivePlan}
+              onUpdatePlan={handleUpdatePlan}
+              onCreatePlan={handleCreatePlan}
+              onDeletePlan={handleDeletePlan}
               onCreateCustomCatalogExercise={handleCreateCustomCatalogExercise}
               onGoToImporter={() => setActiveTab('config')}
             />
@@ -2537,11 +2766,11 @@ export default function FitHubMonoPage() {
             <div className="border border-zinc-800 bg-zinc-950 rounded-xl p-5 space-y-4">
               <div>
                 <h2 className="text-base font-semibold text-white">
-                  Configuração Semanal de Treinos
+                  Configuração Rápida de &ldquo;{activePlan.name}&rdquo;
                 </h2>
                 <p className="text-xs text-zinc-400">
-                  Defina qual dos seus treinos ou descanso (REST) corresponde a
-                  cada dia da semana.
+                  Defina qual treino ou descanso (REST) corresponde a cada dia
+                  da semana dentro do Treino Semanal ativo.
                 </p>
               </div>
 

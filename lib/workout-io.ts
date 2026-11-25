@@ -11,20 +11,23 @@ import {
   type ExerciseDefinition,
   REST_CODE,
   type ScheduleMap,
+  WEEK_DAYS_MON_FIRST,
   type WorkoutCode,
   type WorkoutsMap,
   buildPrepLabel,
   buildValidLabel,
   buildWarmupLabel,
+  calcPercentageKg,
+  formatKg,
   getOrderedWorkoutCodes,
   normalizeWorkoutCode,
   sanitizeNonNegativeNumber,
-  calcPercentageKg,
-  formatKg,
+  sanitizeRestSeconds,
 } from './workout-data';
 
 export interface WorkoutImportResult {
   format: 'markdown' | 'csv';
+  planName?: string;
   workouts: WorkoutsMap;
   scheduleOverrides: Partial<ScheduleMap>;
   weightsOverrides: Record<string, number>;
@@ -184,6 +187,18 @@ function parseWeightKg(raw: string, fallback = 20): number {
   return sanitizeNonNegativeNumber(match[1], fallback);
 }
 
+function parseRestSecondsValue(raw: string, fallback = 90): number {
+  const clean = stripMarkdownFormatting(raw).toLowerCase();
+  if (!clean || clean === '—' || clean === '-') return fallback;
+  const minMatch = clean.match(/(\d+(?:[.,]\d+)?)\s*min\b/);
+  if (minMatch) {
+    return sanitizeRestSeconds(Math.round(Number(minMatch[1].replace(',', '.')) * 60), fallback);
+  }
+  const numMatch = clean.match(/(\d+)/);
+  if (!numMatch) return fallback;
+  return sanitizeRestSeconds(Number(numMatch[1]), fallback);
+}
+
 function buildUniqueExerciseId(
   workoutCode: string,
   name: string,
@@ -217,6 +232,7 @@ function createImportedExercise(
     prepPct?: number | null;
     prepLabel?: string;
     weightKg?: number;
+    restSeconds?: number;
   },
   catalog: ExerciseCatalogItem[],
   usedIds: Set<string>
@@ -244,6 +260,7 @@ function createImportedExercise(
       ? params.prepPct
       : catalogItem?.defaultPrepPct ?? null;
   const defaultKg = sanitizeNonNegativeNumber(params.weightKg ?? 20, 20);
+  const restSeconds = sanitizeRestSeconds(params.restSeconds, 90);
 
   return {
     id: buildUniqueExerciseId(workoutCode, resolvedName, catalogItem, usedIds),
@@ -265,6 +282,7 @@ function createImportedExercise(
     sets,
     reps,
     defaultKg,
+    restSeconds,
   };
 }
 
@@ -342,7 +360,8 @@ type CsvColumnKey =
   | 'valid'
   | 'sets'
   | 'reps'
-  | 'weight';
+  | 'weight'
+  | 'rest';
 
 function mapCsvHeader(header: string): CsvColumnKey | null {
   const norm = normalizeSearchText(header).replace(/[\s_-]+/g, '');
@@ -378,6 +397,9 @@ function mapCsvHeader(header: string): CsvColumnKey | null {
   }
   if (['carga100kg', 'carga100', 'carga', 'peso', 'weight', 'kg', 'cargakg'].includes(norm)) {
     return 'weight';
+  }
+  if (['descanso', 'descansoseg', 'descansos', 'rest', 'restseconds', 'rests', 'pausa'].includes(norm)) {
+    return 'rest';
   }
   return null;
 }
@@ -528,10 +550,12 @@ export function parseWorkoutCsv(
     const warmupRaw = getCell('warmup');
     const prepRaw = getCell('prep');
     const weightRaw = getCell('weight');
+    const restRaw = getCell('rest');
 
     const warmupPct = warmupRaw ? parsePercentFraction(warmupRaw) : undefined;
     const prepPct = prepRaw ? parsePercentFraction(prepRaw) : undefined;
     const weightKg = weightRaw ? parseWeightKg(weightRaw, 20) : 20;
+    const restSeconds = restRaw ? parseRestSecondsValue(restRaw, 90) : 90;
 
     const exerciseDef = createImportedExercise(
       code,
@@ -546,6 +570,7 @@ export function parseWorkoutCsv(
         prepPct,
         prepLabel: prepRaw,
         weightKg,
+        restSeconds,
       },
       catalog,
       usedIdsByWorkout[code]
@@ -664,7 +689,8 @@ type MdTableColKey =
   | 'valid'
   | 'sets'
   | 'reps'
-  | 'weight';
+  | 'weight'
+  | 'rest';
 
 function mapMdTableHeaders(cells: string[]): Partial<Record<MdTableColKey, number>> {
   const map: Partial<Record<MdTableColKey, number>> = {};
@@ -686,6 +712,8 @@ function mapMdTableHeaders(cells: string[]): Partial<Record<MdTableColKey, numbe
       map.reps = idx;
     } else if (['carga100%', 'carga100', 'carga', 'peso', 'weight', 'kg'].includes(norm)) {
       map.weight = idx;
+    } else if (['descanso', 'descanso(s)', 'descansoseg', 'rest', 'pausa'].includes(norm)) {
+      map.rest = idx;
     }
   });
   return map;
@@ -698,6 +726,7 @@ function parseBulletExerciseLine(line: string): {
   reps?: number;
   validLabel?: string;
   weightKg?: number;
+  restSeconds?: number;
 } | null {
   const withoutMarker = line
     .trim()
@@ -711,8 +740,9 @@ function parseBulletExerciseLine(line: string): {
   let reps: number | undefined;
   let validLabel: string | undefined;
   let muscleGroup: string | undefined;
+  let restSeconds: number | undefined;
 
-  // Se houver separação por pipes inline: "Supino Reto | Peito | 3x8 | 60kg"
+  // Se houver separação por pipes inline: "Supino Reto | Peito | 3x8 | 60kg | 90s"
   if (text.includes('|')) {
     const parts = text.split('|').map((p) => p.trim()).filter(Boolean);
     if (parts.length >= 2) {
@@ -724,14 +754,23 @@ function parseBulletExerciseLine(line: string): {
           sets = parsed.sets;
           reps = parsed.reps;
           validLabel = parsed.validLabel;
+        } else if (/\d+(?:[.,]\d+)?\s*(?:s|seg|min)\b/i.test(part)) {
+          restSeconds = parseRestSecondsValue(part, 90);
         } else if (/\d+(?:[.,]\d+)?\s*kg/i.test(part) || /^\d+(?:[.,]\d+)?$/.test(part)) {
           weightKg = parseWeightKg(part, 20);
         } else if (!muscleGroup) {
           muscleGroup = part;
         }
       }
-      return { name, muscleGroup, sets, reps, validLabel, weightKg };
+      return { name, muscleGroup, sets, reps, validLabel, weightKg, restSeconds };
     }
+  }
+
+  // Extrai tempo de descanso (ex: "90s", "120 seg", "2min")
+  const restMatch = text.match(/[@(-]?\s*(\d+(?:[.,]\d+)?\s*(?:s|seg|segundos|min))\b\)?/i);
+  if (restMatch) {
+    restSeconds = parseRestSecondsValue(restMatch[1], 90);
+    text = text.replace(restMatch[0], ' ');
   }
 
   // Extrai carga em kg (ex: "60kg", "60 kg", "22,5 kg")
@@ -759,7 +798,7 @@ function parseBulletExerciseLine(line: string): {
     .trim();
 
   if (!name) return null;
-  return { name, muscleGroup, sets, reps, validLabel, weightKg };
+  return { name, muscleGroup, sets, reps, validLabel, weightKg, restSeconds };
 }
 
 export function parseWorkoutMarkdown(
@@ -790,6 +829,7 @@ export function parseWorkoutMarkdown(
   let currentCode: string | null = null;
   let inScheduleSection = false;
   let tableHeaderMap: Partial<Record<MdTableColKey, number>> | null = null;
+  let detectedPlanName: string | undefined;
 
   const ensureWorkoutSection = (headingText: string) => {
     const parsed = parseWorkoutHeading(headingText);
@@ -837,11 +877,23 @@ export function parseWorkoutMarkdown(
         continue;
       }
 
-      // Ignora título geral "# FitHub Mono — Ficha Atualizada..." quando houver subtítulos ##
+      // Captura o nome do Treino Semanal no título # principal quando houver subtítulos ##
       if (
         level === 1 &&
-        (normHeading.includes('fithub') || normHeading.includes('ficha atualizada'))
+        (normHeading.includes('fithub') ||
+          normHeading.includes('ficha atualizada') ||
+          normHeading.includes('treino semanal') ||
+          normHeading.includes('ficha'))
       ) {
+        const cleanedPlan = headingText
+          .split('— Ficha Atualizada')[0]
+          .trim();
+        if (
+          cleanedPlan &&
+          normalizeSearchText(cleanedPlan) !== 'fithub mono'
+        ) {
+          detectedPlanName = cleanedPlan;
+        }
         inScheduleSection = false;
         currentCode = null;
         continue;
@@ -938,9 +990,16 @@ export function parseWorkoutMarkdown(
       );
       const setsRaw = getCol('sets');
       const repsRaw = getCol('reps');
+      const restRaw = getCol('rest');
       const weightRaw = getCol(
         'weight',
-        tableHeaderMap ? undefined : cells.length >= 2 ? cells.length - 1 : undefined
+        tableHeaderMap
+          ? undefined
+          : cells.length >= 7
+            ? 5
+            : cells.length >= 2
+              ? cells.length - 1
+              : undefined
       );
 
       // Se tabela simplificada teve "Séries" na col 1 (ex: | Supino | 3x8 | 60kg |)
@@ -972,6 +1031,7 @@ export function parseWorkoutMarkdown(
       const warmupPct = warmupRaw ? parsePercentFraction(warmupRaw) : undefined;
       const prepPct = prepRaw ? parsePercentFraction(prepRaw) : undefined;
       const weightKg = weightRaw ? parseWeightKg(weightRaw, 20) : 20;
+      const restSeconds = restRaw ? parseRestSecondsValue(restRaw, 90) : 90;
 
       const exerciseDef = createImportedExercise(
         currentCode,
@@ -986,6 +1046,7 @@ export function parseWorkoutMarkdown(
           prepPct,
           prepLabel: prepRaw,
           weightKg,
+          restSeconds,
         },
         catalog,
         usedIdsByWorkout[currentCode]
@@ -1041,6 +1102,7 @@ export function parseWorkoutMarkdown(
 
   return {
     format: 'markdown',
+    planName: detectedPlanName,
     workouts,
     scheduleOverrides,
     weightsOverrides,
@@ -1055,28 +1117,37 @@ export function parseWorkoutImport(
   filename?: string,
   catalog: ExerciseCatalogItem[] = SYSTEM_EXERCISE_CATALOG
 ): WorkoutImportResult {
+  const cleanFileName = filename
+    ? filename.replace(/\.(md|markdown|csv|txt)$/i, '').replace(/[-_]+/g, ' ').trim()
+    : undefined;
+
+  const withFallbackPlanName = (res: WorkoutImportResult): WorkoutImportResult => ({
+    ...res,
+    planName: res.planName || cleanFileName || undefined,
+  });
+
   const lowerName = (filename ?? '').toLowerCase();
   if (lowerName.endsWith('.csv')) {
-    return parseWorkoutCsv(rawText, catalog);
+    return withFallbackPlanName(parseWorkoutCsv(rawText, catalog));
   }
   if (lowerName.endsWith('.md') || lowerName.endsWith('.markdown')) {
-    return parseWorkoutMarkdown(rawText, catalog);
+    return withFallbackPlanName(parseWorkoutMarkdown(rawText, catalog));
   }
 
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   const firstLine = trimmed.split(/\r?\n/)[0] ?? '';
   if (/^#{1,4}\s+/m.test(trimmed) || /^\|.+\|/m.test(trimmed)) {
-    return parseWorkoutMarkdown(trimmed, catalog);
+    return withFallbackPlanName(parseWorkoutMarkdown(trimmed, catalog));
   }
   if (/[,;\t]/.test(firstLine) && mapCsvHeader(firstLine.split(/[,;\t]/)[0] ?? '') !== null) {
-    return parseWorkoutCsv(trimmed, catalog);
+    return withFallbackPlanName(parseWorkoutCsv(trimmed, catalog));
   }
   if (trimmed.includes(',') || trimmed.includes(';')) {
     const csvAttempt = parseWorkoutCsv(trimmed, catalog);
-    if (!csvAttempt.error) return csvAttempt;
+    if (!csvAttempt.error) return withFallbackPlanName(csvAttempt);
   }
 
-  return parseWorkoutMarkdown(trimmed, catalog);
+  return withFallbackPlanName(parseWorkoutMarkdown(trimmed, catalog));
 }
 
 // ================= EXPORTERS & TEMPLATES =================
@@ -1086,7 +1157,8 @@ export function generateWorkoutMarkdown(
   schedule: ScheduleMap,
   weights: Record<string, number>,
   todayBr: string,
-  filterCode: WorkoutCode | 'ALL' = 'ALL'
+  filterCode: WorkoutCode | 'ALL' = 'ALL',
+  planName?: string
 ): string {
   const availableCodes = getOrderedWorkoutCodes(workouts, false);
   const codesToExport =
@@ -1096,8 +1168,9 @@ export function generateWorkoutMarkdown(
         ? [filterCode]
         : [];
 
+  const headerTitle = planName?.trim() || 'FitHub Mono';
   const lines: string[] = [
-    `# FitHub Mono — Ficha Atualizada (${todayBr})`,
+    `# ${headerTitle} — Ficha Atualizada (${todayBr})`,
     '',
   ];
 
@@ -1106,7 +1179,7 @@ export function generateWorkoutMarkdown(
     lines.push('');
     lines.push('| Dia | Treino |');
     lines.push('| :--- | :--- |');
-    for (const day of DAYS_OF_WEEK) {
+    for (const day of WEEK_DAYS_MON_FIRST) {
       lines.push(`| ${day.short} | ${schedule[day.key] ?? REST_CODE} |`);
     }
     lines.push('');
@@ -1118,9 +1191,9 @@ export function generateWorkoutMarkdown(
     lines.push(`## ${w.title} — ${w.subtitle}`);
     lines.push('');
     lines.push(
-      '| Exercício | Músculo | Aquecimento | Preparatória | Séries Válidas | Carga 100% |'
+      '| Exercício | Músculo | Aquecimento | Preparatória | Séries Válidas | Carga 100% | Descanso |'
     );
-    lines.push('| :--- | :--- | :--- | :--- | :--- | ---: |');
+    lines.push('| :--- | :--- | :--- | :--- | :--- | ---: | ---: |');
 
     for (const ex of w.exercises) {
       const workKg = sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0);
@@ -1130,9 +1203,10 @@ export function generateWorkoutMarkdown(
         warmupKg !== null ? `${ex.warmupLabel} → **${formatKg(warmupKg)}**` : '—';
       const prepCol =
         prepKg !== null ? `${ex.prepLabel} → **${formatKg(prepKg)}**` : '—';
+      const restSec = sanitizeRestSeconds(ex.restSeconds, 90);
 
       lines.push(
-        `| ${ex.name} | ${ex.muscleGroup} | ${warmupCol} | ${prepCol} | ${ex.validLabel} | **${formatKg(workKg)}** |`
+        `| ${ex.name} | ${ex.muscleGroup} | ${warmupCol} | ${prepCol} | ${ex.validLabel} | **${formatKg(workKg)}** | ${restSec}s |`
       );
     }
     lines.push('');
@@ -1155,7 +1229,7 @@ export function generateWorkoutCsv(
         : [];
 
   const rows: string[] = [
-    'Treino,Subtitulo,Exercicio,Musculo,Aquecimento,Aquecimento_Kg,Preparatoria,Preparatoria_Kg,Series_Validas,Carga_100_Kg',
+    'Treino,Subtitulo,Exercicio,Musculo,Aquecimento,Aquecimento_Kg,Preparatoria,Preparatoria_Kg,Series_Validas,Carga_100_Kg,Descanso_Seg',
   ];
 
   const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
@@ -1167,6 +1241,7 @@ export function generateWorkoutCsv(
       const workKg = sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0);
       const warmupKg = calcPercentageKg(workKg, ex.warmupPct);
       const prepKg = calcPercentageKg(workKg, ex.prepPct);
+      const restSec = sanitizeRestSeconds(ex.restSeconds, 90);
 
       rows.push(
         [
@@ -1180,6 +1255,7 @@ export function generateWorkoutCsv(
           prepKg !== null ? String(prepKg) : '',
           esc(ex.validLabel),
           String(workKg),
+          String(restSec),
         ].join(',')
       );
     }

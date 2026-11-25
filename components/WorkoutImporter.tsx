@@ -3,6 +3,7 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarPlus,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -25,7 +26,8 @@ interface WorkoutImporterProps {
   catalog: ExerciseCatalogItem[];
   onApplyImport: (
     result: WorkoutImportResult,
-    mode: 'replace' | 'merge'
+    mode: 'new-plan' | 'replace' | 'merge',
+    newPlanName?: string
   ) => void;
 }
 
@@ -49,11 +51,13 @@ export default function WorkoutImporter({
   const [rawText, setRawText] = useState('');
   const [filename, setFilename] = useState<string | undefined>(undefined);
   const [preview, setPreview] = useState<WorkoutImportResult | null>(null);
+  const [newPlanNameInput, setNewPlanNameInput] = useState('Treino Importado');
   const [appliedMessage, setAppliedMessage] = useState<string | null>(null);
 
   const runParse = (text: string, fname?: string) => {
     setAppliedMessage(null);
     const parsed = parseWorkoutImport(text, fname, catalog);
+    setNewPlanNameInput(parsed.planName || 'Treino Importado');
     setPreview(parsed);
   };
 
@@ -70,13 +74,16 @@ export default function WorkoutImporter({
     }
   };
 
-  const handleApply = (mode: 'replace' | 'merge') => {
+  const handleApply = (mode: 'new-plan' | 'replace' | 'merge') => {
     if (!preview || preview.error) return;
-    onApplyImport(preview, mode);
+    const cleanName = newPlanNameInput.trim() || 'Treino Importado';
+    onApplyImport(preview, mode, cleanName);
     setAppliedMessage(
-      mode === 'replace'
-        ? `Ficha substituída com sucesso: ${preview.totalWorkouts} treino(s) e ${preview.totalExercises} exercício(s) aplicados.`
-        : `Treinos mesclados com sucesso: ${preview.totalWorkouts} treino(s) e ${preview.totalExercises} exercício(s) adicionados/atualizados.`
+      mode === 'new-plan'
+        ? `Novo Treino Semanal "${cleanName}" criado e ativado: ${preview.totalWorkouts} treino(s) e ${preview.totalExercises} exercício(s).`
+        : mode === 'replace'
+          ? `Treino semanal atual substituído com sucesso: ${preview.totalWorkouts} treino(s) e ${preview.totalExercises} exercício(s).`
+          : `Treinos mesclados ao semanal atual: ${preview.totalWorkouts} treino(s) e ${preview.totalExercises} exercício(s).`
     );
     setPreview(null);
   };
@@ -215,7 +222,7 @@ export default function WorkoutImporter({
       {/* Pré-visualização estruturada */}
       {preview && !preview.error && (
         <div className="border border-zinc-700 bg-black rounded-xl p-4 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-zinc-800">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-zinc-800">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded bg-white text-black font-bold">
@@ -236,21 +243,46 @@ export default function WorkoutImporter({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => handleApply('new-plan')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white text-black text-xs font-medium hover:bg-zinc-200 transition-colors"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                Criar Novo Treino Semanal
+              </button>
+              <button
+                type="button"
                 onClick={() => handleApply('merge')}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-700 bg-zinc-900 text-xs font-medium text-white hover:border-white transition-colors"
               >
                 <Layers className="w-3.5 h-3.5" />
-                Mesclar aos Meus Treinos
+                Mesclar ao Semanal Atual
               </button>
               <button
                 type="button"
                 onClick={() => handleApply('replace')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white text-black text-xs font-medium hover:bg-zinc-200 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-800 bg-black text-xs font-medium text-zinc-300 hover:border-white hover:text-white transition-colors"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Substituir Ficha Atual
+                Substituir Semanal Atual
               </button>
             </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <label
+              htmlFor="import-plan-name"
+              className="font-mono text-[11px] uppercase text-zinc-400 shrink-0"
+            >
+              Nome do Novo Treino Semanal:
+            </label>
+            <input
+              id="import-plan-name"
+              type="text"
+              value={newPlanNameInput}
+              onChange={(e) => setNewPlanNameInput(e.target.value)}
+              placeholder="Ex: Treino Push/Pull/Legs"
+              className="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-white"
+            />
           </div>
 
           {scheduleEntries.length > 0 && (

@@ -27,6 +27,7 @@ export interface ExerciseDefinition {
   sets: number;
   reps: number;
   defaultKg: number;
+  restSeconds?: number;
   catalogId?: string;
   equipment?: string;
 }
@@ -39,6 +40,23 @@ export interface WorkoutDefinition {
 }
 
 export type WorkoutsMap = Record<string, WorkoutDefinition>;
+
+export interface WeeklyPlan {
+  id: string;
+  name: string;
+  description: string;
+  schedule: ScheduleMap;
+  workouts: WorkoutsMap;
+  createdAt?: string;
+}
+
+export interface WeeklyPlansState {
+  version: 3;
+  activePlanId: string;
+  plans: WeeklyPlan[];
+}
+
+export const DEFAULT_WEEKLY_PLAN_ID = 'meu-treino-semanal';
 
 export interface WorkoutPreset {
   id: string;
@@ -77,6 +95,8 @@ export interface BackupPayload {
   exportedAt: string;
   schedule: ScheduleMap;
   workouts?: WorkoutsMap;
+  weeklyPlans?: WeeklyPlan[];
+  activePlanId?: string;
   customCatalog?: ExerciseCatalogItem[];
   weights: Record<string, number>;
   attendanceLogs: AttendanceLog[];
@@ -100,6 +120,20 @@ export const DAYS_OF_WEEK: { key: DayOfWeekKey; short: string; full: string }[] 
   { key: '4', short: 'QUI', full: 'Quinta-feira' },
   { key: '5', short: 'SEX', full: 'Sexta-feira' },
   { key: '6', short: 'SÁB', full: 'Sábado' },
+];
+
+export const WEEK_DAYS_MON_FIRST: {
+  key: DayOfWeekKey;
+  short: string;
+  full: string;
+}[] = [
+  DAYS_OF_WEEK[1],
+  DAYS_OF_WEEK[2],
+  DAYS_OF_WEEK[3],
+  DAYS_OF_WEEK[4],
+  DAYS_OF_WEEK[5],
+  DAYS_OF_WEEK[6],
+  DAYS_OF_WEEK[0],
 ];
 
 export const DEFAULT_SCHEDULE: ScheduleMap = {
@@ -751,6 +785,7 @@ export function createExerciseFromCatalog(
     sets: item.defaultSets,
     reps: item.defaultReps,
     defaultKg: sanitizeNonNegativeNumber(defaultKg, 20),
+    restSeconds: 90,
   };
 }
 
@@ -1134,6 +1169,31 @@ function sanitizeNullablePct(value: unknown): number | null {
   return num;
 }
 
+export function sanitizeRestSeconds(value: unknown, fallback = 90): number {
+  const num = sanitizeNonNegativeNumber(value, fallback, true);
+  return Math.min(600, Math.max(0, num));
+}
+
+export function validateAndSanitizeSchedule(
+  raw: unknown,
+  workouts: WorkoutsMap
+): ScheduleMap | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rawSchedule = raw as Record<string, unknown>;
+  const sanitizedSchedule: ScheduleMap = { ...DEFAULT_SCHEDULE };
+  for (const day of DAYS_OF_WEEK) {
+    const val = rawSchedule[day.key];
+    if (!isValidWorkoutCode(val)) {
+      return null;
+    }
+    const normalized = normalizeWorkoutCode(val);
+    sanitizedSchedule[day.key] = workouts[normalized] ? normalized : REST_CODE;
+  }
+  return sanitizedSchedule;
+}
+
 export function validateAndSanitizeWorkouts(raw: unknown): WorkoutsMap | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -1216,6 +1276,7 @@ export function validateAndSanitizeWorkouts(raw: unknown): WorkoutsMap | null {
         sets,
         reps,
         defaultKg,
+        restSeconds: sanitizeRestSeconds(ex.restSeconds, 90),
         catalogId:
           typeof ex.catalogId === 'string' && ex.catalogId.trim()
             ? ex.catalogId.trim()
@@ -1291,6 +1352,210 @@ export function validateAndSanitizeCatalogItems(
   return items;
 }
 
+export function createDefaultWeeklyPlan(): WeeklyPlan {
+  return {
+    id: DEFAULT_WEEKLY_PLAN_ID,
+    name: 'Meu Treino Semanal',
+    description: 'Divisão ABC + Upper/Lower',
+    schedule: { ...DEFAULT_SCHEDULE },
+    workouts: cloneWorkoutsMap(DEFAULT_WORKOUTS),
+  };
+}
+
+export function cloneWeeklyPlan(plan: WeeklyPlan): WeeklyPlan {
+  return {
+    ...plan,
+    schedule: { ...plan.schedule },
+    workouts: cloneWorkoutsMap(plan.workouts),
+  };
+}
+
+export function generateUniquePlanId(
+  name: string,
+  existingIds: Set<string>
+): string {
+  const base = slugifyText(name) || 'treino-semanal';
+  let candidate = base;
+  let suffix = 2;
+  while (existingIds.has(candidate)) {
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+  }
+  existingIds.add(candidate);
+  return candidate;
+}
+
+export function getNextAvailableWorkoutCode(workouts: WorkoutsMap): string {
+  const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+  for (const letter of letters) {
+    if (!workouts[letter]) return letter;
+  }
+  let idx = 1;
+  while (workouts[`T${idx}`]) {
+    idx += 1;
+  }
+  return `T${idx}`;
+}
+
+export function createEmptyWeeklyPlan(
+  name: string,
+  description: string,
+  existingIds: Set<string>
+): WeeklyPlan {
+  const cleanName = name.trim() || 'Novo Treino Semanal';
+  const id = generateUniquePlanId(cleanName, existingIds);
+  return {
+    id,
+    name: cleanName,
+    description:
+      description.trim() ||
+      'Treino montado do zero dia a dia com exercícios, descansos e cargas',
+    schedule: {
+      '0': REST_CODE,
+      '1': 'A',
+      '2': REST_CODE,
+      '3': REST_CODE,
+      '4': REST_CODE,
+      '5': REST_CODE,
+      '6': REST_CODE,
+    },
+    workouts: ensureRestWorkout({
+      A: {
+        code: 'A',
+        title: 'TREINO A',
+        subtitle: 'Treino de Segunda-feira',
+        exercises: [],
+      },
+    }),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function createWeeklyPlanFromPreset(
+  preset: WorkoutPreset,
+  existingIds: Set<string>,
+  customName?: string
+): WeeklyPlan {
+  const finalName = (customName ?? preset.name).trim() || preset.name;
+  const id = generateUniquePlanId(finalName, existingIds);
+  return {
+    id,
+    name: finalName,
+    description: preset.description,
+    schedule: { ...preset.schedule },
+    workouts: cloneWorkoutsMap(preset.workouts),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function validateAndSanitizeWeeklyPlan(raw: unknown): WeeklyPlan | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const workouts = validateAndSanitizeWorkouts(obj.workouts);
+  if (!workouts) return null;
+
+  const schedule =
+    validateAndSanitizeSchedule(obj.schedule, workouts) ??
+    ({
+      '0': REST_CODE,
+      '1': REST_CODE,
+      '2': REST_CODE,
+      '3': REST_CODE,
+      '4': REST_CODE,
+      '5': REST_CODE,
+      '6': REST_CODE,
+    } as ScheduleMap);
+
+  const name =
+    typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim()
+      : 'Treino Semanal';
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? slugifyText(obj.id.trim())
+      : slugifyText(name);
+
+  return {
+    id,
+    name,
+    description:
+      typeof obj.description === 'string'
+        ? obj.description.trim()
+        : 'Plano semanal personalizado',
+    schedule,
+    workouts,
+    createdAt:
+      typeof obj.createdAt === 'string' ? obj.createdAt : undefined,
+  };
+}
+
+export function parseWeeklyPlansEnvelope(
+  raw: unknown,
+  fallbackSchedule?: ScheduleMap
+): WeeklyPlansState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  if (Array.isArray(obj.plans)) {
+    const plans: WeeklyPlan[] = [];
+    const seenIds = new Set<string>();
+    for (const rawPlan of obj.plans) {
+      const sanitized = validateAndSanitizeWeeklyPlan(rawPlan);
+      if (!sanitized) continue;
+      const uniqueId = generateUniquePlanId(sanitized.id, seenIds);
+      plans.push({ ...sanitized, id: uniqueId });
+    }
+    if (plans.length === 0) return null;
+    const requestedActive =
+      typeof obj.activePlanId === 'string' ? obj.activePlanId : '';
+    const activePlanId = plans.some((p) => p.id === requestedActive)
+      ? requestedActive
+      : plans[0].id;
+
+    return {
+      version: 3,
+      activePlanId,
+      plans,
+    };
+  }
+
+  // Retrocompatibilidade com formato v2 (WorkoutsMap direto)
+  const legacyWorkouts = validateAndSanitizeWorkouts(raw);
+  if (!legacyWorkouts) return null;
+
+  const baseSchedule =
+    (fallbackSchedule
+      ? validateAndSanitizeSchedule(fallbackSchedule, legacyWorkouts)
+      : null) ??
+    validateAndSanitizeSchedule(DEFAULT_SCHEDULE, legacyWorkouts) ?? {
+      '0': REST_CODE,
+      '1': REST_CODE,
+      '2': REST_CODE,
+      '3': REST_CODE,
+      '4': REST_CODE,
+      '5': REST_CODE,
+      '6': REST_CODE,
+    };
+
+  return {
+    version: 3,
+    activePlanId: DEFAULT_WEEKLY_PLAN_ID,
+    plans: [
+      {
+        id: DEFAULT_WEEKLY_PLAN_ID,
+        name: 'Meu Treino Semanal',
+        description: 'Divisão ABC + Upper/Lower',
+        schedule: baseSchedule,
+        workouts: legacyWorkouts,
+      },
+    ],
+  };
+}
+
 export function validateAndSanitizeBackup(raw: unknown): {
   valid: boolean;
   data?: BackupPayload;
@@ -1312,36 +1577,55 @@ export function validateAndSanitizeBackup(raw: unknown): {
     };
   }
 
-  const effectiveWorkouts = sanitizedWorkouts ?? DEFAULT_WORKOUTS;
+  let sanitizedWeeklyPlans: WeeklyPlan[] | undefined;
+  if (obj.weeklyPlans !== undefined) {
+    if (!Array.isArray(obj.weeklyPlans)) {
+      return {
+        valid: false,
+        error: 'Estrutura inválida: campo "weeklyPlans" deve ser uma lista.',
+      };
+    }
+    const parsedPlans: WeeklyPlan[] = [];
+    const seenIds = new Set<string>();
+    for (const rawPlan of obj.weeklyPlans) {
+      const p = validateAndSanitizeWeeklyPlan(rawPlan);
+      if (!p) {
+        return {
+          valid: false,
+          error: 'Estrutura inválida: item malformado em "weeklyPlans".',
+        };
+      }
+      const uniqueId = generateUniquePlanId(p.id, seenIds);
+      parsedPlans.push({ ...p, id: uniqueId });
+    }
+    if (parsedPlans.length > 0) {
+      sanitizedWeeklyPlans = parsedPlans;
+    }
+  }
+
+  const requestedActivePlanId =
+    typeof obj.activePlanId === 'string' ? obj.activePlanId : undefined;
+  const activeWeeklyPlan =
+    sanitizedWeeklyPlans && sanitizedWeeklyPlans.length > 0
+      ? sanitizedWeeklyPlans.find((p) => p.id === requestedActivePlanId) ??
+        sanitizedWeeklyPlans[0]
+      : undefined;
+
+  const effectiveWorkouts =
+    sanitizedWorkouts ?? activeWeeklyPlan?.workouts ?? DEFAULT_WORKOUTS;
   const sanitizedCustomCatalog = validateAndSanitizeCatalogItems(
     obj.customCatalog
   );
 
-  if (
-    !obj.schedule ||
-    typeof obj.schedule !== 'object' ||
-    Array.isArray(obj.schedule)
-  ) {
+  const sanitizedSchedule = validateAndSanitizeSchedule(
+    obj.schedule,
+    effectiveWorkouts
+  );
+  if (!sanitizedSchedule) {
     return {
       valid: false,
-      error: 'Estrutura inválida: campo "schedule" ausente ou incorreto.',
+      error: 'Estrutura inválida: campo "schedule" ausente ou inválido.',
     };
-  }
-
-  const rawSchedule = obj.schedule as Record<string, unknown>;
-  const sanitizedSchedule: ScheduleMap = { ...DEFAULT_SCHEDULE };
-  for (const day of DAYS_OF_WEEK) {
-    const val = rawSchedule[day.key];
-    if (!isValidWorkoutCode(val)) {
-      return {
-        valid: false,
-        error: `Agenda inválida no dia ${day.full} (chave "${day.key}").`,
-      };
-    }
-    const normalized = normalizeWorkoutCode(val);
-    sanitizedSchedule[day.key] = effectiveWorkouts[normalized]
-      ? normalized
-      : REST_CODE;
   }
 
   if (
@@ -1358,6 +1642,14 @@ export function validateAndSanitizeBackup(raw: unknown): {
   const rawWeights = obj.weights as Record<string, unknown>;
   const sanitizedWeights: Record<string, number> =
     getDefaultWeightsFromWorkouts(effectiveWorkouts);
+  if (sanitizedWeeklyPlans) {
+    for (const plan of sanitizedWeeklyPlans) {
+      Object.assign(
+        sanitizedWeights,
+        getDefaultWeightsFromWorkouts(plan.workouts)
+      );
+    }
+  }
   for (const [exerciseId, val] of Object.entries(rawWeights)) {
     sanitizedWeights[exerciseId] = sanitizeNonNegativeNumber(
       val,
@@ -1450,13 +1742,15 @@ export function validateAndSanitizeBackup(raw: unknown): {
   return {
     valid: true,
     data: {
-      version: typeof obj.version === 'string' ? obj.version : '2.0',
+      version: typeof obj.version === 'string' ? obj.version : '3.0',
       exportedAt:
         typeof obj.exportedAt === 'string'
           ? obj.exportedAt
           : new Date().toISOString(),
       schedule: sanitizedSchedule,
       workouts: sanitizedWorkouts ?? undefined,
+      weeklyPlans: sanitizedWeeklyPlans,
+      activePlanId: activeWeeklyPlan?.id,
       customCatalog:
         sanitizedCustomCatalog.length > 0 ? sanitizedCustomCatalog : undefined,
       weights: sanitizedWeights,
