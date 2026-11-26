@@ -70,6 +70,17 @@ create table if not exists public.exercise_catalog (
   )
 );
 
+-- 6. Evolução de peso corporal por usuário
+create table if not exists public.body_weight_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users on delete cascade not null,
+  log_date date not null,
+  weight_kg numeric not null check (weight_kg >= 20 and weight_kg <= 400),
+  notes text check (notes is null or char_length(notes) <= 500),
+  created_at timestamptz default now(),
+  unique(user_id, log_date)
+);
+
 -- Migração idempotente de constraints de segurança para bancos já existentes
 do $$
 begin
@@ -133,6 +144,16 @@ begin
       check ((is_system = true and user_id is null) or (is_system = false and user_id is not null));
   exception when duplicate_object then null;
   end;
+
+  begin
+    alter table public.body_weight_logs
+      add constraint body_weight_logs_bounds_valid
+      check (
+        weight_kg >= 20 and weight_kg <= 400
+        and (notes is null or char_length(notes) <= 500)
+      );
+  exception when duplicate_object then null;
+  end;
 end $$;
 
 create index if not exists idx_attendance_logs_user_date
@@ -150,12 +171,16 @@ create index if not exists idx_exercise_catalog_muscle_group
 create index if not exists idx_exercise_catalog_user_id
   on public.exercise_catalog (user_id);
 
+create index if not exists idx_body_weight_logs_user_date
+  on public.body_weight_logs (user_id, log_date asc);
+
 -- Ativar Row Level Security (RLS)
 alter table public.user_schedules enable row level security;
 alter table public.user_workouts enable row level security;
 alter table public.attendance_logs enable row level security;
 alter table public.exercise_logs enable row level security;
 alter table public.exercise_catalog enable row level security;
+alter table public.body_weight_logs enable row level security;
 
 -- Políticas de segurança estritas (auth.uid() = user_id)
 drop policy if exists "user_schedules_owner_all" on public.user_schedules;
@@ -182,6 +207,13 @@ create policy "attendance_logs_owner_all"
 drop policy if exists "exercise_logs_owner_all" on public.exercise_logs;
 create policy "exercise_logs_owner_all"
   on public.exercise_logs
+  for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "body_weight_logs_owner_all" on public.body_weight_logs;
+create policy "body_weight_logs_owner_all"
+  on public.body_weight_logs
   for all
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);

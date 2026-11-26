@@ -10,6 +10,7 @@ import {
   Clock,
   CopyPlus,
   Plus,
+  QrCode,
   Search,
   Sparkles,
   Split,
@@ -74,6 +75,7 @@ interface WorkoutBuilderProps {
   onDeletePlan: (planId: string) => void;
   onCreateCustomCatalogExercise: (item: ExerciseCatalogItem) => void;
   onGoToImporter: () => void;
+  onOpenSharePlan?: (planId: string) => void;
 }
 
 const WARMUP_OPTIONS: { label: string; value: string }[] = [
@@ -153,6 +155,7 @@ export default function WorkoutBuilder({
   onDeletePlan,
   onCreateCustomCatalogExercise,
   onGoToImporter,
+  onOpenSharePlan,
 }: WorkoutBuilderProps) {
   const [viewingPlanId, setViewingPlanId] = useState<string>(activePlanId);
   const effectivePlan = useMemo(
@@ -1061,6 +1064,18 @@ export default function WorkoutBuilder({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white bg-white text-black font-mono text-[11px] font-bold hover:bg-zinc-200 transition-colors"
               >
                 Ativar este Semanal
+              </button>
+            )}
+
+            {onOpenSharePlan && (
+              <button
+                type="button"
+                onClick={() => onOpenSharePlan(effectivePlan.id)}
+                title="Compartilhar este treino semanal por Link ou QR Code"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 text-xs text-white hover:border-white transition-colors"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                Compartilhar / QR
               </button>
             )}
 

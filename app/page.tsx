@@ -15,17 +15,23 @@ import {
 } from 'recharts';
 import {
   Activity,
+  ArrowLeftRight,
+  ArrowUpRight,
+  Award,
   BarChart3,
   Calendar,
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Cloud,
   CloudOff,
   Copy,
+  Disc,
   Download,
   Dumbbell,
   FileSpreadsheet,
@@ -33,22 +39,29 @@ import {
   Flame,
   History,
   LogOut,
+  Minus,
   Moon,
-  Pause,
   Pencil,
-  Play,
   Plus,
+  QrCode,
   RefreshCw,
-  RotateCcw,
+  Scale,
   Settings,
+  ShieldAlert,
+  Smartphone,
   Sun,
   Timer,
+  Trash2,
   TrendingUp,
   Upload,
   X,
   XCircle,
 } from 'lucide-react';
 import AuthGate from '@/components/AuthGate';
+import ExerciseSwapModal from '@/components/ExerciseSwapModal';
+import PlateCalculatorModal from '@/components/PlateCalculatorModal';
+import RestTimer from '@/components/RestTimer';
+import SharePlanModal from '@/components/SharePlanModal';
 import WorkoutBuilder from '@/components/WorkoutBuilder';
 import WorkoutImporter from '@/components/WorkoutImporter';
 import {
@@ -57,10 +70,13 @@ import {
   mergeCatalogs,
 } from '@/lib/exercise-catalog';
 import {
+  MAX_BODY_WEIGHT_KG,
   MAX_IMPORT_FILE_BYTES,
   MAX_NOTES_LENGTH,
   MAX_REPS,
+  MAX_SETS,
   MAX_WEIGHT_KG,
+  MIN_BODY_WEIGHT_KG,
   getScopedStorageKey,
   isDangerousObjectKey,
   sanitizeTextField,
@@ -69,23 +85,32 @@ import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   type AttendanceLog,
   type BackupPayload,
+  type BodyWeightLog,
   DAYS_OF_WEEK,
   DEFAULT_SCHEDULE,
   DEFAULT_WEEKLY_PLAN_ID,
   DEFAULT_WORKOUTS,
   type DayOfWeekKey,
+  type ExerciseDefinition,
   type ExerciseLog,
   REST_CODE,
+  type RirValue,
   type ScheduleMap,
+  type SetEntry,
   WEEK_DAYS_MON_FIRST,
   type WeeklyPlan,
   type WeeklyPlansState,
   type WorkoutCode,
   type WorkoutsMap,
+  applyDeloadWeight,
+  buildPrepLabel,
+  buildValidLabel,
+  buildWarmupLabel,
   calcPercentageKg,
   cloneWorkoutsMap,
   createDefaultWeeklyPlan,
   ensureRestWorkout,
+  estimateOneRepMax,
   formatKg,
   generateUniquePlanId,
   getAllWorkoutExercises,
@@ -95,7 +120,9 @@ import {
   sanitizeNonNegativeNumber,
   sanitizeRestSeconds,
   validateAndSanitizeBackup,
+  validateAndSanitizeBodyWeightLogs,
   validateAndSanitizeCatalogItems,
+  validateAndSanitizeSetLogsByDate,
   validateAndSanitizeWorkouts,
 } from '@/lib/workout-data';
 import {
@@ -153,6 +180,10 @@ const LS_KEYS = {
   COMPLETED_EXERCISES: 'fithub_mono_completed_exercises_v1',
   ATTENDANCE: 'fithub_mono_attendance_logs_v1',
   EXERCISE_LOGS: 'fithub_mono_exercise_logs_v1',
+  BODY_WEIGHT_LOGS: 'fithub_mono_body_weight_logs_v1',
+  SET_LOGS: 'fithub_mono_set_logs_v1',
+  SWAPS_BY_DATE: 'fithub_mono_swaps_by_date_v1',
+  DELOAD_MODE: 'fithub_mono_deload_mode_v1',
 };
 
 const PENDING_SYNC_KEY = 'fithub_mono_pending_sync_v1';
@@ -167,6 +198,10 @@ const SCOPED_DATA_KEYS = [
   LS_KEYS.COMPLETED_EXERCISES,
   LS_KEYS.ATTENDANCE,
   LS_KEYS.EXERCISE_LOGS,
+  LS_KEYS.BODY_WEIGHT_LOGS,
+  LS_KEYS.SET_LOGS,
+  LS_KEYS.SWAPS_BY_DATE,
+  LS_KEYS.DELOAD_MODE,
 ] as const;
 
 interface PendingAttendanceItem {
@@ -197,6 +232,8 @@ interface PendingSyncQueue {
   attendanceUpserts: Record<string, PendingAttendanceItem>;
   exerciseSnapshots: Record<string, PendingExerciseSnapshot>;
   customExercises: Record<string, ExerciseCatalogItem>;
+  bodyWeightUpserts: Record<string, BodyWeightLog>;
+  bodyWeightDeletes: Record<string, boolean>;
 }
 
 function createEmptyPendingQueue(): PendingSyncQueue {
@@ -204,6 +241,8 @@ function createEmptyPendingQueue(): PendingSyncQueue {
     attendanceUpserts: {},
     exerciseSnapshots: {},
     customExercises: {},
+    bodyWeightUpserts: {},
+    bodyWeightDeletes: {},
   };
 }
 
@@ -212,7 +251,9 @@ function countPendingQueueItems(queue: PendingSyncQueue): number {
     (queue.plansEnvelope ? 1 : 0) +
     Object.keys(queue.attendanceUpserts).length +
     Object.keys(queue.exerciseSnapshots).length +
-    Object.keys(queue.customExercises).length
+    Object.keys(queue.customExercises).length +
+    Object.keys(queue.bodyWeightUpserts).length +
+    Object.keys(queue.bodyWeightDeletes).length
   );
 }
 
@@ -238,6 +279,14 @@ function readPendingQueue(userId: string): PendingSyncQueue {
     customExercises:
       parsed.customExercises && typeof parsed.customExercises === 'object'
         ? parsed.customExercises
+        : {},
+    bodyWeightUpserts:
+      parsed.bodyWeightUpserts && typeof parsed.bodyWeightUpserts === 'object'
+        ? parsed.bodyWeightUpserts
+        : {},
+    bodyWeightDeletes:
+      parsed.bodyWeightDeletes && typeof parsed.bodyWeightDeletes === 'object'
+        ? parsed.bodyWeightDeletes
         : {},
   };
 }
@@ -290,6 +339,10 @@ function loadHydratedDataForScope(scope: string): {
   completedByDate: Record<string, Record<string, boolean>>;
   attendanceLogs: AttendanceLog[];
   exerciseLogs: ExerciseLog[];
+  bodyWeightLogs: BodyWeightLog[];
+  setLogsByDate: Record<string, Record<string, SetEntry[]>>;
+  swapsByDate: Record<string, Record<string, ExerciseDefinition>>;
+  deloadMode: boolean;
 } {
   const savedSchedule = safeJsonParse<ScheduleMap>(
     readScopedStorageItem(LS_KEYS.SCHEDULE, scope),
@@ -380,6 +433,21 @@ function loadHydratedDataForScope(scope: string): {
     );
   }
 
+  const savedBodyWeights = validateAndSanitizeBodyWeightLogs(
+    safeJsonParse<unknown>(
+      readScopedStorageItem(LS_KEYS.BODY_WEIGHT_LOGS, scope),
+      []
+    )
+  );
+  const savedSetLogs = validateAndSanitizeSetLogsByDate(
+    safeJsonParse<unknown>(readScopedStorageItem(LS_KEYS.SET_LOGS, scope), {})
+  );
+  const savedSwaps = safeJsonParse<
+    Record<string, Record<string, ExerciseDefinition>>
+  >(readScopedStorageItem(LS_KEYS.SWAPS_BY_DATE, scope), {});
+  const savedDeload =
+    readScopedStorageItem(LS_KEYS.DELOAD_MODE, scope) === 'true';
+
   return {
     plans: loadedPlans,
     activePlanId: loadedActivePlanId,
@@ -389,6 +457,13 @@ function loadHydratedDataForScope(scope: string): {
     completedByDate: savedCompleted,
     attendanceLogs: Array.isArray(savedAttendance) ? savedAttendance : [],
     exerciseLogs: Array.isArray(savedExerciseLogs) ? savedExerciseLogs : [],
+    bodyWeightLogs: savedBodyWeights,
+    setLogsByDate: savedSetLogs,
+    swapsByDate:
+      savedSwaps && typeof savedSwaps === 'object' && !Array.isArray(savedSwaps)
+        ? savedSwaps
+        : {},
+    deloadMode: savedDeload,
   };
 }
 
@@ -531,14 +606,28 @@ export default function FitHubMonoPage() {
   >({});
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLog[]>([]);
   const [exerciseLogs, setExerciseLogs] = useState<ExerciseLog[]>([]);
+  const [bodyWeightLogs, setBodyWeightLogs] = useState<BodyWeightLog[]>([]);
+  const [setLogsByDate, setSetLogsByDate] = useState<
+    Record<string, Record<string, SetEntry[]>>
+  >({});
+  const [swapsByDate, setSwapsByDate] = useState<
+    Record<string, Record<string, ExerciseDefinition>>
+  >({});
+  const [deloadMode, setDeloadMode] = useState(false);
+  const [expandedSetRows, setExpandedSetRows] = useState<
+    Record<string, boolean>
+  >({});
   const [sessionNotesByDate, setSessionNotesByDate] = useState<
     Record<string, string>
   >({});
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
 
-  // Analytics
+  // Analytics & Evolução Corporal
   const [selectedChartExerciseId, setSelectedChartExerciseId] =
     useState<string>('a-voador');
+  const [bwDateInput, setBwDateInput] = useState<string>('2026-01-01');
+  const [bwWeightInput, setBwWeightInput] = useState<string>('');
+  const [bwNotesInput, setBwNotesInput] = useState<string>('');
 
   // Exportação / Importação
   const [notionWorkoutFilter, setNotionWorkoutFilter] = useState<
@@ -551,11 +640,33 @@ export default function FitHubMonoPage() {
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Cronômetro flutuante
+  // Modais: Calculadora de Anilhas, Máquina Ocupada (Swap) e Compartilhamento QR
+  const [plateCalcModal, setPlateCalcModal] = useState<{
+    exerciseId?: string;
+    exerciseName: string;
+    stageLabel: string;
+    targetKg: number;
+    allowApply: boolean;
+  } | null>(null);
+  const [swapModalOriginalEx, setSwapModalOriginalEx] =
+    useState<ExerciseDefinition | null>(null);
+  const [shareModalState, setShareModalState] = useState<{
+    open: boolean;
+    planId?: string;
+    incomingToken?: string | null;
+  }>({ open: false });
+
+  // Cronômetro flutuante de precisão (Date.now()) + Screen Wake Lock
   const [timerOpen, setTimerOpen] = useState(false);
   const [timerSeconds, setTimerSeconds] = useState(90);
   const [timerRunning, setTimerRunning] = useState(false);
   const [timerInitial, setTimerInitial] = useState(90);
+  const [timerEndTimeMs, setTimerEndTimeMs] = useState<number | null>(null);
+
+  const [wakeLockSupported, setWakeLockSupported] = useState(false);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
+  const wakeLockWantedRef = useRef(false);
 
   // Escopo isolado de localStorage (null na tela de login para não misturar dados)
   const activeStorageScope = useMemo(() => {
@@ -596,6 +707,11 @@ export default function FitHubMonoPage() {
     setCompletedByDate(data.completedByDate);
     setAttendanceLogs(data.attendanceLogs);
     setExerciseLogs(data.exerciseLogs);
+    setBodyWeightLogs(data.bodyWeightLogs);
+    setSetLogsByDate(data.setLogsByDate);
+    setSwapsByDate(data.swapsByDate);
+    setDeloadMode(data.deloadMode);
+    setExpandedSetRows({});
     setSessionNotesByDate({});
   }, []);
 
@@ -608,6 +724,11 @@ export default function FitHubMonoPage() {
     setCompletedByDate({});
     setAttendanceLogs([]);
     setExerciseLogs([]);
+    setBodyWeightLogs([]);
+    setSetLogsByDate({});
+    setSwapsByDate({});
+    setDeloadMode(false);
+    setExpandedSetRows({});
     setSessionNotesByDate({});
     setActiveTab('daily');
   }, []);
@@ -776,6 +897,40 @@ export default function FitHubMonoPage() {
           }
         }
 
+        for (const [dateKey] of Object.entries(queue.bodyWeightDeletes)) {
+          try {
+            const { error } = await supabase
+              .from('body_weight_logs')
+              .delete()
+              .eq('user_id', userId)
+              .eq('log_date', dateKey);
+            if (!error || isSchemaMissingError(error)) {
+              delete queue.bodyWeightDeletes[dateKey];
+            }
+          } catch {
+            // Mantém na fila
+          }
+        }
+
+        for (const [dateKey, bw] of Object.entries(queue.bodyWeightUpserts)) {
+          try {
+            const { error } = await supabase.from('body_weight_logs').upsert(
+              {
+                user_id: userId,
+                log_date: bw.log_date,
+                weight_kg: bw.weight_kg,
+                notes: bw.notes ?? null,
+              },
+              { onConflict: 'user_id,log_date' }
+            );
+            if (!error || isSchemaMissingError(error)) {
+              delete queue.bodyWeightUpserts[dateKey];
+            }
+          } catch {
+            // Mantém na fila
+          }
+        }
+
         const remaining = writePendingQueue(userId, queue);
         setPendingSyncCount(remaining);
       } finally {
@@ -882,7 +1037,7 @@ export default function FitHubMonoPage() {
 
       setSyncingCloud(true);
       try {
-        const [schedRes, workoutsRes, catalogRes, attRes, exRes] =
+        const [schedRes, workoutsRes, catalogRes, attRes, exRes, bwRes] =
           await Promise.all([
             supabase
               .from('user_schedules')
@@ -905,6 +1060,11 @@ export default function FitHubMonoPage() {
               .order('log_date', { ascending: false }),
             supabase
               .from('exercise_logs')
+              .select('*')
+              .eq('user_id', userId)
+              .order('log_date', { ascending: true }),
+            supabase
+              .from('body_weight_logs')
               .select('*')
               .eq('user_id', userId)
               .order('log_date', { ascending: true }),
@@ -1048,6 +1208,30 @@ export default function FitHubMonoPage() {
             });
           }
         }
+
+        if (!bwRes.error && Array.isArray(bwRes.data)) {
+          const mappedBw = validateAndSanitizeBodyWeightLogs(
+            bwRes.data.map((row) => ({
+              id: row.id,
+              log_date: String(row.log_date),
+              weight_kg: row.weight_kg,
+              notes: row.notes ?? null,
+              created_at: row.created_at,
+            }))
+          );
+          const pendingBwValues = Object.values(
+            remainingQueue.bodyWeightUpserts
+          );
+          const mergedBw = [
+            ...mappedBw.filter(
+              (b) =>
+                !remainingQueue.bodyWeightUpserts[b.log_date] &&
+                !remainingQueue.bodyWeightDeletes[b.log_date]
+            ),
+            ...pendingBwValues,
+          ].sort((a, b) => a.log_date.localeCompare(b.log_date));
+          setBodyWeightLogs(mergedBw);
+        }
       } finally {
         setSyncingCloud(false);
       }
@@ -1075,6 +1259,26 @@ export default function FitHubMonoPage() {
       const nowIso = toIsoDateLocal(new Date());
       setTodayIso(nowIso);
       setSelectedDate(nowIso);
+      setBwDateInput(nowIso);
+
+      if (typeof navigator !== 'undefined') {
+        setWakeLockSupported('wakeLock' in navigator);
+        if ('serviceWorker' in navigator) {
+          void navigator.serviceWorker.register('/sw.js').catch(() => {});
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const shareParam = params.get('share');
+        if (shareParam) {
+          setShareModalState({
+            open: true,
+            incomingToken: shareParam,
+          });
+          window.history.replaceState({}, '', window.location.pathname);
+        }
+      }
 
       const savedTheme = localStorage.getItem(LS_KEYS.THEME);
       if (savedTheme === 'light' || savedTheme === 'dark') {
@@ -1256,20 +1460,85 @@ export default function FitHubMonoPage() {
     );
   }, [exerciseLogs, hydrated, activeStorageScope]);
 
-  // Cronômetro tick
   useEffect(() => {
-    if (!timerRunning) return;
-    const id = window.setInterval(() => {
-      setTimerSeconds((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          return 0;
-        }
-        return prev - 1;
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.BODY_WEIGHT_LOGS, activeStorageScope),
+      JSON.stringify(bodyWeightLogs)
+    );
+  }, [bodyWeightLogs, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.SET_LOGS, activeStorageScope),
+      JSON.stringify(setLogsByDate)
+    );
+  }, [setLogsByDate, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.SWAPS_BY_DATE, activeStorageScope),
+      JSON.stringify(swapsByDate)
+    );
+  }, [swapsByDate, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.DELOAD_MODE, activeStorageScope),
+      deloadMode ? 'true' : 'false'
+    );
+  }, [deloadMode, hydrated, activeStorageScope]);
+
+  // Screen Wake Lock (manter tela do celular acesa durante o treino)
+  const requestScreenWakeLock = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinelRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener('release', () => {
+        setWakeLockActive(false);
       });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [timerRunning]);
+    } catch {
+      setWakeLockActive(false);
+    }
+  }, []);
+
+  const handleToggleWakeLock = useCallback(async () => {
+    if (wakeLockActive && wakeLockSentinelRef.current) {
+      wakeLockWantedRef.current = false;
+      try {
+        await wakeLockSentinelRef.current.release();
+      } catch {
+        // Ignora
+      }
+      wakeLockSentinelRef.current = null;
+      setWakeLockActive(false);
+      return;
+    }
+    wakeLockWantedRef.current = true;
+    await requestScreenWakeLock();
+  }, [wakeLockActive, requestScreenWakeLock]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        wakeLockWantedRef.current &&
+        (!wakeLockSentinelRef.current || wakeLockSentinelRef.current.released)
+      ) {
+        void requestScreenWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      void wakeLockSentinelRef.current?.release().catch(() => {});
+    };
+  }, [requestScreenWakeLock]);
 
   // Cálculos da data selecionada
   const selectedDayKey = String(
@@ -1293,25 +1562,90 @@ export default function FitHubMonoPage() {
   const sessionNotes =
     sessionNotesByDate[selectedDate] ?? currentAttendance?.notes ?? '';
 
-  // Última carga registrada antes da data selecionada (para comparativo de delta)
-  const previousExerciseWeights = useMemo(() => {
-    const map: Record<string, number> = {};
+  // Slots efetivos do dia (considerando substituições temporárias de "Máquina Ocupada")
+  const effectiveDailySlots = useMemo(() => {
+    const swapsToday = swapsByDate[selectedDate] ?? {};
+    return activeWorkout.exercises.map((origEx) => {
+      const swapped = Object.prototype.hasOwnProperty.call(
+        swapsToday,
+        origEx.id
+      )
+        ? swapsToday[origEx.id]
+        : undefined;
+      return {
+        origEx,
+        ex: swapped ?? origEx,
+        isSwapped: Boolean(swapped),
+      };
+    });
+  }, [activeWorkout.exercises, swapsByDate, selectedDate]);
+
+  // Histórico por exercício antes da data selecionada (delta de carga, PRs e sugestão de subir carga)
+  const exerciseBestHistory = useMemo(() => {
+    const map: Record<
+      string,
+      {
+        lastKg: number;
+        maxKg: number;
+        max1RM: number;
+        lastLog: ExerciseLog;
+      }
+    > = {};
     const sorted = [...exerciseLogs]
       .filter((e) => e.log_date < selectedDate)
       .sort((a, b) => a.log_date.localeCompare(b.log_date));
+
     for (const item of sorted) {
-      map[item.exercise_id] = item.work_weight_kg;
+      const est1rm = estimateOneRepMax(
+        item.work_weight_kg,
+        item.reps_performed
+      );
+      const prev = map[item.exercise_id];
+      if (!prev) {
+        map[item.exercise_id] = {
+          lastKg: item.work_weight_kg,
+          maxKg: item.work_weight_kg,
+          max1RM: est1rm,
+          lastLog: item,
+        };
+      } else {
+        prev.lastKg = item.work_weight_kg;
+        prev.maxKg = Math.max(prev.maxKg, item.work_weight_kg);
+        prev.max1RM = Math.max(prev.max1RM, est1rm);
+        prev.lastLog = item;
+      }
     }
     return map;
   }, [exerciseLogs, selectedDate]);
 
   const activeWorkoutTonnage = useMemo(() => {
-    return activeWorkout.exercises.reduce((acc, ex) => {
-      const w = sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0);
+    const daySetsMap = setLogsByDate[selectedDate] ?? {};
+    return effectiveDailySlots.reduce((acc, { ex }) => {
+      const customSets = daySetsMap[ex.id];
+      if (customSets && customSets.length > 0) {
+        const setsVol = customSets.reduce(
+          (sum, s) => sum + s.kg * s.reps,
+          0
+        );
+        return acc + setsVol;
+      }
+      const baseW = sanitizeNonNegativeNumber(
+        weights[ex.id] ?? ex.defaultKg,
+        0
+      );
+      const effectiveW = deloadMode ? applyDeloadWeight(baseW) : baseW;
       const r = sanitizeNonNegativeNumber(repsMap[ex.id] ?? ex.reps, 0, true);
-      return acc + w * r * ex.sets;
+      const effectiveSets = deloadMode ? Math.max(1, ex.sets - 1) : ex.sets;
+      return acc + effectiveW * r * effectiveSets;
     }, 0);
-  }, [activeWorkout.exercises, weights, repsMap]);
+  }, [
+    effectiveDailySlots,
+    setLogsByDate,
+    selectedDate,
+    weights,
+    deloadMode,
+    repsMap,
+  ]);
 
   // Handlers de Auth e Isolamento de Sessão
   const handleEnterLocalMode = () => {
@@ -1548,7 +1882,71 @@ export default function FitHubMonoPage() {
     void syncWeeklyPlansToCloud(nextPlans, activePlan.id);
   };
 
-  // Handlers de Treino Diário
+  // Controles exatos do Cronômetro de Academia (baseados em Date.now())
+  const startTimerPreset = useCallback((seconds: number) => {
+    const safe = Math.max(0, Math.round(seconds));
+    setTimerInitial(safe);
+    setTimerSeconds(safe);
+    if (safe > 0) {
+      setTimerEndTimeMs(Date.now() + safe * 1000);
+      setTimerRunning(true);
+    } else {
+      setTimerEndTimeMs(null);
+      setTimerRunning(false);
+    }
+    setTimerOpen(true);
+  }, []);
+
+  const handleTimerTogglePause = useCallback(() => {
+    if (timerRunning) {
+      setTimerRunning(false);
+      setTimerEndTimeMs(null);
+      return;
+    }
+    const base = timerSeconds > 0 ? timerSeconds : timerInitial;
+    setTimerSeconds(base);
+    setTimerEndTimeMs(Date.now() + base * 1000);
+    setTimerRunning(true);
+  }, [timerRunning, timerSeconds, timerInitial]);
+
+  const handleTimerAddSeconds = useCallback(
+    (delta: number) => {
+      const nextSec = Math.max(1, timerSeconds + delta);
+      setTimerSeconds(nextSec);
+      setTimerInitial((prev) => Math.max(prev, nextSec));
+      setTimerEndTimeMs(Date.now() + nextSec * 1000);
+      setTimerRunning(true);
+    },
+    [timerSeconds]
+  );
+
+  const handleTimerReset = useCallback(() => {
+    setTimerRunning(false);
+    setTimerEndTimeMs(null);
+    setTimerSeconds(timerInitial);
+  }, [timerInitial]);
+
+  const handleTimerSyncRemaining = useCallback(
+    (remainingSeconds: number, finished: boolean) => {
+      setTimerSeconds((prev) =>
+        prev === remainingSeconds ? prev : remainingSeconds
+      );
+      if (finished) {
+        setTimerRunning(false);
+        setTimerEndTimeMs(null);
+      }
+    },
+    []
+  );
+
+  const showTemporaryFeedback = (msg: string) => {
+    setStatusFeedback(msg);
+    window.setTimeout(() => {
+      setStatusFeedback((prev) => (prev === msg ? null : prev));
+    }, 4000);
+  };
+
+  // Handlers de Treino Diário, Série a Série + RIR, Swap e Deload
   const handleWeightChange = (exerciseId: string, rawVal: string) => {
     if (isDangerousObjectKey(exerciseId)) return;
     const clean = Math.min(
@@ -1576,10 +1974,7 @@ export default function FitHubMonoPage() {
     if (nextVal && !timerRunning) {
       const targetRest = sanitizeRestSeconds(restSeconds, 90);
       if (targetRest > 0) {
-        setTimerSeconds(targetRest);
-        setTimerInitial(targetRest);
-        setTimerOpen(true);
-        setTimerRunning(true);
+        startTimerPreset(targetRest);
       }
     }
     setCompletedByDate((prev) => {
@@ -1594,11 +1989,346 @@ export default function FitHubMonoPage() {
     });
   };
 
-  const showTemporaryFeedback = (msg: string) => {
-    setStatusFeedback(msg);
-    window.setTimeout(() => {
-      setStatusFeedback((prev) => (prev === msg ? null : prev));
-    }, 3500);
+  const buildInitialSetEntries = (
+    ex: ExerciseDefinition,
+    workKg: number,
+    reps: number
+  ): SetEntry[] => {
+    const targetCount = deloadMode ? Math.max(1, ex.sets - 1) : ex.sets;
+    return Array.from({ length: targetCount }, (_, idx) => ({
+      setNumber: idx + 1,
+      kg: workKg,
+      reps,
+      rir: 1,
+      done: false,
+    }));
+  };
+
+  const handleToggleExpandSets = (
+    ex: ExerciseDefinition,
+    currentWorkKg: number,
+    currentReps: number
+  ) => {
+    const isOpening = !expandedSetRows[ex.id];
+    setExpandedSetRows((prev) => ({ ...prev, [ex.id]: isOpening }));
+    if (isOpening && !setLogsByDate[selectedDate]?.[ex.id]) {
+      const initial = buildInitialSetEntries(ex, currentWorkKg, currentReps);
+      setSetLogsByDate((prev) => ({
+        ...prev,
+        [selectedDate]: {
+          ...(prev[selectedDate] ?? {}),
+          [ex.id]: initial,
+        },
+      }));
+    }
+  };
+
+  const handleUpdateSetEntry = (
+    ex: ExerciseDefinition,
+    setIdx: number,
+    patch: Partial<SetEntry>,
+    fallbackKg: number,
+    fallbackReps: number
+  ) => {
+    setSetLogsByDate((prev) => {
+      const currentDay = prev[selectedDate] ?? {};
+      const existing =
+        currentDay[ex.id] ??
+        buildInitialSetEntries(ex, fallbackKg, fallbackReps);
+      const updated = existing.map((entry, idx) =>
+        idx === setIdx ? { ...entry, ...patch } : entry
+      );
+      return {
+        ...prev,
+        [selectedDate]: {
+          ...currentDay,
+          [ex.id]: updated,
+        },
+      };
+    });
+  };
+
+  const handleToggleSetDone = (
+    ex: ExerciseDefinition,
+    setIdx: number,
+    fallbackKg: number,
+    fallbackReps: number
+  ) => {
+    const currentDay = setLogsByDate[selectedDate] ?? {};
+    const existing =
+      currentDay[ex.id] ??
+      buildInitialSetEntries(ex, fallbackKg, fallbackReps);
+    const targetSet = existing[setIdx];
+    if (!targetSet) return;
+    const nextDone = !targetSet.done;
+
+    const updated = existing.map((entry, idx) =>
+      idx === setIdx ? { ...entry, done: nextDone } : entry
+    );
+
+    setSetLogsByDate((prev) => ({
+      ...prev,
+      [selectedDate]: {
+        ...(prev[selectedDate] ?? {}),
+        [ex.id]: updated,
+      },
+    }));
+
+    if (nextDone) {
+      const targetRest = sanitizeRestSeconds(ex.restSeconds, 90);
+      if (targetRest > 0) {
+        startTimerPreset(targetRest);
+      }
+    }
+
+    const allSetsDone = updated.length > 0 && updated.every((s) => s.done);
+    setCompletedByDate((prev) => ({
+      ...prev,
+      [selectedDate]: {
+        ...(prev[selectedDate] ?? {}),
+        [ex.id]: allSetsDone,
+      },
+    }));
+  };
+
+  const handleAddExtraSet = (
+    ex: ExerciseDefinition,
+    fallbackKg: number,
+    fallbackReps: number
+  ) => {
+    setSetLogsByDate((prev) => {
+      const currentDay = prev[selectedDate] ?? {};
+      const existing =
+        currentDay[ex.id] ??
+        buildInitialSetEntries(ex, fallbackKg, fallbackReps);
+      if (existing.length >= MAX_SETS) return prev;
+      const last = existing[existing.length - 1];
+      const nextSet: SetEntry = {
+        setNumber: existing.length + 1,
+        kg: last ? last.kg : fallbackKg,
+        reps: last ? last.reps : fallbackReps,
+        rir: last ? last.rir : 1,
+        done: false,
+      };
+      return {
+        ...prev,
+        [selectedDate]: {
+          ...currentDay,
+          [ex.id]: [...existing, nextSet],
+        },
+      };
+    });
+  };
+
+  const handleRemoveLastSet = (ex: ExerciseDefinition) => {
+    setSetLogsByDate((prev) => {
+      const currentDay = prev[selectedDate] ?? {};
+      const existing = currentDay[ex.id];
+      if (!existing || existing.length <= 1) return prev;
+      return {
+        ...prev,
+        [selectedDate]: {
+          ...currentDay,
+          [ex.id]: existing.slice(0, -1),
+        },
+      };
+    });
+  };
+
+  // Substituição temporária na sessão ("Máquina Ocupada")
+  const handleSelectDailySubstitute = (
+    origEx: ExerciseDefinition,
+    item: ExerciseCatalogItem
+  ) => {
+    const swapId = `swap-${origEx.id}-${item.id}`;
+    const warmupPct = item.defaultWarmupPct ?? null;
+    const prepPct = item.defaultPrepPct ?? null;
+    const swappedDef: ExerciseDefinition = {
+      id: swapId,
+      catalogId: item.id,
+      name: item.name,
+      muscleGroup: item.muscleGroup,
+      equipment: item.equipment,
+      warmupPct,
+      warmupLabel: buildWarmupLabel(warmupPct),
+      prepPct,
+      prepLabel: buildPrepLabel(prepPct),
+      validLabel: buildValidLabel(origEx.sets, origEx.reps),
+      sets: origEx.sets,
+      reps: origEx.reps,
+      defaultKg: sanitizeNonNegativeNumber(
+        weights[swapId] ?? origEx.defaultKg,
+        20
+      ),
+      restSeconds: origEx.restSeconds ?? 90,
+    };
+
+    setSwapsByDate((prev) => ({
+      ...prev,
+      [selectedDate]: {
+        ...(prev[selectedDate] ?? {}),
+        [origEx.id]: swappedDef,
+      },
+    }));
+    setWeights((prev) =>
+      prev[swapId] !== undefined
+        ? prev
+        : { ...prev, [swapId]: swappedDef.defaultKg }
+    );
+    showTemporaryFeedback(
+      `"${origEx.name}" substituído hoje por "${item.name}" (seu Treino Semanal permanece intacto).`
+    );
+  };
+
+  const handleRestoreOriginalExercise = (origExId: string) => {
+    setSwapsByDate((prev) => {
+      const currentDay = { ...(prev[selectedDate] ?? {}) };
+      delete currentDay[origExId];
+      return {
+        ...prev,
+        [selectedDate]: currentDay,
+      };
+    });
+    showTemporaryFeedback('Exercício original restaurado para a sessão de hoje.');
+  };
+
+  // Importação instantânea via Link / QR Code Compartilhado
+  const handleImportSharedPlan = (
+    sharedPlan: WeeklyPlan,
+    weightsOverrides: Record<string, number>
+  ) => {
+    const existingIds = new Set(weeklyPlans.map((p) => p.id));
+    const newId = generateUniquePlanId(sharedPlan.name, existingIds);
+
+    // Remapeia IDs de exercício com o prefixo do novo plano para isolar cargas
+    const remappedWeights: Record<string, number> = {};
+    const remappedWorkouts: WorkoutsMap = {};
+    for (const [code, def] of Object.entries(sharedPlan.workouts)) {
+      if (code === REST_CODE) {
+        remappedWorkouts[code] = def;
+        continue;
+      }
+      remappedWorkouts[code] = {
+        ...def,
+        exercises: def.exercises.map((ex, idx) => {
+          const nextExId = `${newId}-${ex.id}-${idx + 1}`;
+          const kg = sanitizeNonNegativeNumber(
+            weightsOverrides[ex.id] ?? ex.defaultKg,
+            20
+          );
+          remappedWeights[nextExId] = kg;
+          return {
+            ...ex,
+            id: nextExId,
+            defaultKg: kg,
+          };
+        }),
+      };
+    }
+
+    const createdPlan: WeeklyPlan = {
+      ...sharedPlan,
+      id: newId,
+      workouts: ensureRestWorkout(remappedWorkouts),
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextPlans = [...weeklyPlans, createdPlan];
+    setWeeklyPlans(nextPlans);
+    setActivePlanId(createdPlan.id);
+    setWeights((prev) => ({ ...prev, ...remappedWeights }));
+    syncWeeklyPlansToCloud(nextPlans, createdPlan.id);
+    setActiveTab('daily');
+    showTemporaryFeedback(
+      `Treino semanal "${createdPlan.name}" adicionado e ativado com sucesso!`
+    );
+  };
+
+  // Evolução de Peso Corporal (kg)
+  const handleAddBodyWeightLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedWeight = sanitizeNonNegativeNumber(bwWeightInput, 0);
+    if (
+      parsedWeight < MIN_BODY_WEIGHT_KG ||
+      parsedWeight > MAX_BODY_WEIGHT_KG
+    ) {
+      return;
+    }
+    const cleanDate = bwDateInput || todayIso;
+    const cleanNotes = sanitizeTextField(bwNotesInput, 500, '') || null;
+    const entry: BodyWeightLog = {
+      log_date: cleanDate,
+      weight_kg: Math.round(parsedWeight * 10) / 10,
+      notes: cleanNotes,
+      created_at: new Date().toISOString(),
+    };
+
+    setBodyWeightLogs((prev) =>
+      [...prev.filter((b) => b.log_date !== cleanDate), entry].sort((a, b) =>
+        a.log_date.localeCompare(b.log_date)
+      )
+    );
+    setBwWeightInput('');
+    setBwNotesInput('');
+
+    if (user && accessMode === 'cloud' && supabase) {
+      const userId = user.id;
+      const queueBw = () => {
+        enqueuePendingSync(userId, (q) => {
+          delete q.bodyWeightDeletes[cleanDate];
+          q.bodyWeightUpserts[cleanDate] = entry;
+        });
+      };
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueBw();
+        return;
+      }
+      try {
+        const { error } = await supabase.from('body_weight_logs').upsert(
+          {
+            user_id: userId,
+            log_date: entry.log_date,
+            weight_kg: entry.weight_kg,
+            notes: entry.notes ?? null,
+          },
+          { onConflict: 'user_id,log_date' }
+        );
+        if (error && !isSchemaMissingError(error)) {
+          queueBw();
+        }
+      } catch {
+        queueBw();
+      }
+    }
+  };
+
+  const handleDeleteBodyWeightLog = async (logDate: string) => {
+    setBodyWeightLogs((prev) => prev.filter((b) => b.log_date !== logDate));
+    if (user && accessMode === 'cloud' && supabase) {
+      const userId = user.id;
+      const queueDel = () => {
+        enqueuePendingSync(userId, (q) => {
+          delete q.bodyWeightUpserts[logDate];
+          q.bodyWeightDeletes[logDate] = true;
+        });
+      };
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueDel();
+        return;
+      }
+      try {
+        const { error } = await supabase
+          .from('body_weight_logs')
+          .delete()
+          .eq('user_id', userId)
+          .eq('log_date', logDate);
+        if (error && !isSchemaMissingError(error)) {
+          queueDel();
+        }
+      } catch {
+        queueDel();
+      }
+    }
   };
 
   const handleRegisterAttendance = async (status: 'completed' | 'missed') => {
@@ -1606,8 +2336,12 @@ export default function FitHubMonoPage() {
       status === 'completed'
         ? Math.round(activeWorkoutTonnage * 100) / 100
         : 0;
+    const rawNotesWithDeload =
+      deloadMode && status === 'completed' && !sessionNotes.includes('[DELOAD]')
+        ? `[DELOAD -20%] ${sessionNotes}`.trim()
+        : sessionNotes;
     const cleanNotes =
-      sanitizeTextField(sessionNotes, MAX_NOTES_LENGTH, '') || null;
+      sanitizeTextField(rawNotesWithDeload, MAX_NOTES_LENGTH, '') || null;
 
     const newAttendance: AttendanceLog = {
       log_date: selectedDate,
@@ -1625,16 +2359,56 @@ export default function FitHubMonoPage() {
     setAttendanceLogs(nextAttendance);
 
     let snapshotRows: ExerciseLog[] = [];
-    if (status === 'completed' && activeWorkout.exercises.length > 0) {
-      snapshotRows = activeWorkout.exercises.map((ex) => {
-        const w = Math.min(
-          MAX_WEIGHT_KG,
-          sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0)
-        );
-        const r = Math.min(
-          MAX_REPS,
-          sanitizeNonNegativeNumber(repsMap[ex.id] ?? ex.reps, 0, true)
-        );
+    let prCount = 0;
+
+    if (status === 'completed' && effectiveDailySlots.length > 0) {
+      const daySetsMap = setLogsByDate[selectedDate] ?? {};
+
+      snapshotRows = effectiveDailySlots.map(({ ex }) => {
+        const loggedSets = daySetsMap[ex.id];
+        let w: number;
+        let r: number;
+        let setsCount: number;
+        let rowTonnage: number;
+
+        if (loggedSets && loggedSets.length > 0) {
+          const activeSets = loggedSets.some((s) => s.done)
+            ? loggedSets.filter((s) => s.done)
+            : loggedSets;
+          setsCount = Math.min(MAX_SETS, activeSets.length);
+          w = Math.min(
+            MAX_WEIGHT_KG,
+            Math.max(...activeSets.map((s) => s.kg), 0)
+          );
+          const totalReps = activeSets.reduce((acc, s) => acc + s.reps, 0);
+          r = Math.min(
+            MAX_REPS,
+            Math.max(1, Math.round(totalReps / activeSets.length))
+          );
+          rowTonnage =
+            Math.round(
+              activeSets.reduce((acc, s) => acc + s.kg * s.reps, 0) * 100
+            ) / 100;
+        } else {
+          const baseW = Math.min(
+            MAX_WEIGHT_KG,
+            sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0)
+          );
+          w = deloadMode ? applyDeloadWeight(baseW) : baseW;
+          r = Math.min(
+            MAX_REPS,
+            sanitizeNonNegativeNumber(repsMap[ex.id] ?? ex.reps, 0, true)
+          );
+          setsCount = deloadMode ? Math.max(1, ex.sets - 1) : ex.sets;
+          rowTonnage = Math.round(w * r * setsCount * 100) / 100;
+        }
+
+        const hist = exerciseBestHistory[ex.id];
+        const est1rm = estimateOneRepMax(w, r);
+        if (hist && (w > hist.maxKg || est1rm > hist.max1RM)) {
+          prCount += 1;
+        }
+
         return {
           log_date: selectedDate,
           workout_code: activeWorkoutCode,
@@ -1643,8 +2417,8 @@ export default function FitHubMonoPage() {
           muscle_group: ex.muscleGroup,
           work_weight_kg: w,
           reps_performed: r,
-          sets_performed: ex.sets,
-          tonnage_kg: Math.round(w * r * ex.sets * 100) / 100,
+          sets_performed: setsCount,
+          tonnage_kg: rowTonnage,
           created_at: new Date().toISOString(),
         };
       });
@@ -1662,7 +2436,7 @@ export default function FitHubMonoPage() {
 
       // Marca todos os exercícios do dia como checados visualmente
       const allDoneForDay: Record<string, boolean> = {};
-      for (const ex of activeWorkout.exercises) {
+      for (const { ex } of effectiveDailySlots) {
         allDoneForDay[ex.id] = true;
       }
       setCompletedByDate((prev) => ({
@@ -1774,17 +2548,11 @@ export default function FitHubMonoPage() {
 
     showTemporaryFeedback(
       status === 'completed'
-        ? `Treino ${activeWorkoutCode} concluído e salvo (${tonnage.toLocaleString('pt-BR')} kg).`
+        ? `Treino ${activeWorkoutCode} concluído (${tonnage.toLocaleString('pt-BR')} kg)${
+            prCount > 0 ? ` • ★ ${prCount} NOVO(S) PR(S) BATIDO(S)!` : '.'
+          }`
         : `Falta registrada em ${formatDateBr(selectedDate)}.`
     );
-  };
-
-  // Cronômetro controles
-  const startTimerPreset = (seconds: number) => {
-    setTimerInitial(seconds);
-    setTimerSeconds(seconds);
-    setTimerRunning(true);
-    setTimerOpen(true);
   };
 
   // Configuração Semanal na aba Config
@@ -1945,6 +2713,7 @@ export default function FitHubMonoPage() {
             fullDate: formatDateBr(l.log_date),
             peso: l.work_weight_kg,
             reps: l.reps_performed,
+            est1RM: estimateOneRepMax(l.work_weight_kg, l.reps_performed),
           }))
         : [
             {
@@ -1956,8 +2725,52 @@ export default function FitHubMonoPage() {
                 0
               ),
               reps: effectiveChartExercise.reps,
+              est1RM: estimateOneRepMax(
+                sanitizeNonNegativeNumber(
+                  weights[effectiveChartExercise.id] ??
+                    effectiveChartExercise.defaultKg,
+                  0
+                ),
+                effectiveChartExercise.reps
+              ),
             },
           ];
+
+    const max1RMSelected = progressionData.reduce(
+      (max, d) => Math.max(max, d.est1RM ?? 0),
+      0
+    );
+
+    // Evolução de Peso Corporal × Força (1RM)
+    const sortedBw = [...bodyWeightLogs].sort((a, b) =>
+      a.log_date.localeCompare(b.log_date)
+    );
+    const currentBodyWeight =
+      sortedBw.length > 0 ? sortedBw[sortedBw.length - 1].weight_kg : null;
+    const initialBodyWeight =
+      sortedBw.length > 0 ? sortedBw[0].weight_kg : null;
+    const bodyWeightDelta =
+      currentBodyWeight !== null && initialBodyWeight !== null
+        ? Math.round((currentBodyWeight - initialBodyWeight) * 10) / 10
+        : 0;
+
+    // Cruza datas de peso corporal com o último 1RM conhecido do exercício selecionado
+    const fallbackBase1RM =
+      progressionData.length > 0 ? (progressionData[0].est1RM ?? 0) : 0;
+    const bodyWeightChartData = sortedBw.map((bw) => {
+      let matched1RM = fallbackBase1RM;
+      for (const fl of filteredLogs) {
+        if (fl.log_date <= bw.log_date) {
+          matched1RM = estimateOneRepMax(fl.work_weight_kg, fl.reps_performed);
+        }
+      }
+      return {
+        date: formatShortDateBr(bw.log_date),
+        fullDate: formatDateBr(bw.log_date),
+        pesoCorporal: bw.weight_kg,
+        forca1RM: matched1RM,
+      };
+    });
 
     // Volume muscular semanal baseado na agenda atual (séries válidas planejadas na semana)
     const muscleMap = new Map<string, number>();
@@ -2002,12 +2815,18 @@ export default function FitHubMonoPage() {
       totalSets,
       heatmapDays,
       progressionData,
+      max1RMSelected,
+      currentBodyWeight,
+      bodyWeightDelta,
+      bodyWeightChartData,
+      sortedBodyWeightDesc: [...sortedBw].reverse(),
       muscleVolumeData,
       usedPlannedMuscleVolume: recentLogs.length === 0,
       chronologicalJournal,
     };
   }, [
     attendanceLogs,
+    bodyWeightLogs,
     effectiveChartExercise,
     exerciseLogs,
     schedule,
@@ -2044,7 +2863,7 @@ export default function FitHubMonoPage() {
 
   const handleExportJson = () => {
     const payload: BackupPayload = {
-      version: '3.0',
+      version: '3.1',
       exportedAt: new Date().toISOString(),
       schedule,
       workouts,
@@ -2054,6 +2873,8 @@ export default function FitHubMonoPage() {
       weights,
       attendanceLogs,
       exerciseLogs,
+      bodyWeightLogs,
+      setLogsByDate,
     };
     downloadTextFile(
       `fithub-mono-backup-${todayIso}.json`,
@@ -2127,6 +2948,12 @@ export default function FitHubMonoPage() {
       setWeights(result.data.weights);
       setAttendanceLogs(result.data.attendanceLogs);
       setExerciseLogs(result.data.exerciseLogs);
+      if (result.data.bodyWeightLogs) {
+        setBodyWeightLogs(result.data.bodyWeightLogs);
+      }
+      if (result.data.setLogsByDate) {
+        setSetLogsByDate(result.data.setLogsByDate);
+      }
 
       if (user && accessMode === 'cloud' && supabase) {
         const userId = user.id;
@@ -2295,7 +3122,7 @@ export default function FitHubMonoPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleToggleTheme}
@@ -2313,6 +3140,40 @@ export default function FitHubMonoPage() {
                 <Sun className="w-3.5 h-3.5" />
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setShareModalState({ open: true, planId: activePlan.id })
+              }
+              title="Compartilhar ou receber Treino Semanal via Link / QR Code"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-950 text-xs font-mono text-zinc-300 hover:border-zinc-600 hover:text-white transition-colors"
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">QR / Link</span>
+            </button>
+
+            {wakeLockSupported && (
+              <button
+                type="button"
+                onClick={() => void handleToggleWakeLock()}
+                title={
+                  wakeLockActive
+                    ? 'Tela acesa ativa durante o treino'
+                    : 'Manter tela do celular acesa durante o treino'
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono transition-colors ${
+                  wakeLockActive
+                    ? 'bg-white text-black border-white font-bold'
+                    : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600 hover:text-white'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">
+                  {wakeLockActive ? 'Tela Acesa' : 'Tela'}
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -2573,6 +3434,19 @@ export default function FitHubMonoPage() {
                       <Pencil className="w-3 h-3" />
                       Editar no Semanal
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeloadMode((prev) => !prev)}
+                      title="Ativar ou desativar Semana de Deload (-20% nas cargas e -1 série de volume)"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] transition-colors ${
+                        deloadMode
+                          ? 'bg-white text-black border-white font-bold'
+                          : 'border-zinc-800 bg-black text-zinc-400 hover:border-zinc-600 hover:text-white'
+                      }`}
+                    >
+                      <ShieldAlert className="w-3 h-3" />
+                      {deloadMode ? 'DELOAD ATIVO (-20%)' : 'Modo Deload'}
+                    </button>
                   </div>
                   <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
                     {activeWorkout.title}
@@ -2602,6 +3476,23 @@ export default function FitHubMonoPage() {
                   </button>
                 </div>
               </div>
+
+              {deloadMode && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-600 bg-black px-3.5 py-2.5 font-mono text-xs text-zinc-200">
+                  <span>
+                    <strong>MODO DELOAD (-20%) ATIVO:</strong> Cargas reduzidas
+                    em 20% e volume ajustado (-1 série) para regeneração
+                    articular e do SNC, preservando suas cargas reais de 100%.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDeloadMode(false)}
+                    className="px-2.5 py-1 rounded bg-white text-black text-[11px] font-bold hover:bg-zinc-200"
+                  >
+                    Sair do Deload
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-zinc-800">
                 <div className="md:col-span-2">
@@ -2709,174 +3600,572 @@ export default function FitHubMonoPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800/80 text-sm">
-                      {activeWorkout.exercises.map((ex) => {
-                        const workKg = sanitizeNonNegativeNumber(
+                      {effectiveDailySlots.map(({ origEx, ex, isSwapped }) => {
+                        const baseWorkKg = sanitizeNonNegativeNumber(
                           weights[ex.id] ?? ex.defaultKg,
                           0
                         );
+                        const workKg = deloadMode
+                          ? applyDeloadWeight(baseWorkKg)
+                          : baseWorkKg;
                         const repsDone = sanitizeNonNegativeNumber(
                           repsMap[ex.id] ?? ex.reps,
                           0,
                           true
                         );
+                        const effectiveSetsCount = deloadMode
+                          ? Math.max(1, ex.sets - 1)
+                          : ex.sets;
+
                         const warmupKg = calcPercentageKg(workKg, ex.warmupPct);
                         const prepKg = calcPercentageKg(workKg, ex.prepPct);
                         const isChecked = Boolean(
                           completedByDate[selectedDate]?.[ex.id]
                         );
-                        const baselineKg =
-                          previousExerciseWeights[ex.id] ?? ex.defaultKg;
+
+                        const hist = exerciseBestHistory[ex.id];
+                        const baselineKg = hist?.lastKg ?? ex.defaultKg;
                         const deltaKg =
                           Math.round((workKg - baselineKg) * 100) / 100;
+
+                        const daySetEntries = setLogsByDate[selectedDate]?.[ex.id];
+                        const isExpanded = Boolean(expandedSetRows[ex.id]);
+                        const doneSetsCount = daySetEntries
+                          ? daySetEntries.filter((s) => s.done).length
+                          : isChecked
+                            ? effectiveSetsCount
+                            : 0;
+                        const totalSetsCount = daySetEntries
+                          ? daySetEntries.length
+                          : effectiveSetsCount;
+
                         const exTonnage =
-                          Math.round(workKg * repsDone * ex.sets * 100) / 100;
+                          daySetEntries && daySetEntries.length > 0
+                            ? Math.round(
+                                daySetEntries.reduce(
+                                  (sum, s) => sum + s.kg * s.reps,
+                                  0
+                                ) * 100
+                              ) / 100
+                            : Math.round(
+                                workKg * repsDone * effectiveSetsCount * 100
+                              ) / 100;
+
+                        const topSessionKg =
+                          daySetEntries && daySetEntries.length > 0
+                            ? Math.max(...daySetEntries.map((s) => s.kg), 0)
+                            : workKg;
+                        const topSession1RM =
+                          daySetEntries && daySetEntries.length > 0
+                            ? Math.max(
+                                ...daySetEntries.map((s) =>
+                                  estimateOneRepMax(s.kg, s.reps)
+                                ),
+                                0
+                              )
+                            : estimateOneRepMax(workKg, repsDone);
+
+                        const isNewPr =
+                          !deloadMode &&
+                          Boolean(hist) &&
+                          (topSessionKg > (hist?.maxKg ?? 0) ||
+                            topSession1RM > (hist?.max1RM ?? 0));
+
+                        const suggestLoadIncrease =
+                          !deloadMode &&
+                          !isNewPr &&
+                          Boolean(hist?.lastLog) &&
+                          (hist?.lastLog.reps_performed ?? 0) >= ex.reps &&
+                          (hist?.lastLog.sets_performed ?? 0) >= ex.sets &&
+                          baseWorkKg <= (hist?.lastLog.work_weight_kg ?? 0);
 
                         return (
-                          <tr
-                            key={ex.id}
-                            className={`transition-colors ${
-                              isChecked
-                                ? 'bg-zinc-900/60'
-                                : 'hover:bg-zinc-900/30'
-                            }`}
-                          >
-                            <td className="py-3.5 px-4 text-center">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleToggleExerciseDone(
-                                    ex.id,
-                                    ex.restSeconds
-                                  )
-                                }
-                                aria-label={`Marcar ${ex.name} como concluído`}
-                                className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition-colors ${
-                                  isChecked
-                                    ? 'bg-white text-black border-white'
-                                    : 'bg-black text-transparent border-zinc-700 hover:border-zinc-400'
-                                }`}
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-
-                            <td className="py-3.5 px-4">
-                              <div
-                                className={`font-medium ${
-                                  isChecked
-                                    ? 'text-zinc-400 line-through'
-                                    : 'text-white'
-                                }`}
-                              >
-                                {ex.name}
-                              </div>
-                              <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-500 mt-0.5">
-                                <span>{ex.muscleGroup}</span>
+                          <React.Fragment key={origEx.id}>
+                            <tr
+                              className={`transition-colors ${
+                                isChecked
+                                  ? 'bg-zinc-900/60'
+                                  : 'hover:bg-zinc-900/30'
+                              }`}
+                            >
+                              <td className="py-3.5 px-4 text-center">
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    startTimerPreset(
-                                      sanitizeRestSeconds(ex.restSeconds, 90)
+                                    handleToggleExerciseDone(
+                                      ex.id,
+                                      ex.restSeconds
                                     )
                                   }
-                                  title="Iniciar cronômetro de descanso deste exercício"
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border border-zinc-800 bg-black text-[10px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
+                                  aria-label={`Marcar ${ex.name} como concluído`}
+                                  className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition-colors ${
+                                    isChecked
+                                      ? 'bg-white text-black border-white'
+                                      : 'bg-black text-transparent border-zinc-700 hover:border-zinc-400'
+                                  }`}
                                 >
-                                  <Timer className="w-2.5 h-2.5" />
-                                  {sanitizeRestSeconds(ex.restSeconds, 90)}s
+                                  <Check className="w-3.5 h-3.5" />
                                 </button>
-                              </div>
-                            </td>
+                              </td>
 
-                            <td className="py-3.5 px-4">
-                              {warmupKg !== null ? (
-                                <div className="space-y-0.5">
-                                  <div className="font-mono text-xs font-semibold text-white">
-                                    {formatKg(warmupKg)}
-                                  </div>
-                                  <div className="font-mono text-[11px] text-zinc-500">
-                                    {ex.warmupLabel}
-                                  </div>
+                              <td className="py-3.5 px-4">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`font-medium ${
+                                      isChecked
+                                        ? 'text-zinc-400 line-through'
+                                        : 'text-white'
+                                    }`}
+                                  >
+                                    {ex.name}
+                                  </span>
+
+                                  {isSwapped && (
+                                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-zinc-600 bg-zinc-900 text-zinc-200">
+                                      HOJE (no lugar de {origEx.name})
+                                    </span>
+                                  )}
+
+                                  {isNewPr && (
+                                    <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-white text-black font-bold">
+                                      <Award className="w-2.5 h-2.5" />
+                                      PR
+                                    </span>
+                                  )}
+
+                                  {suggestLoadIncrease && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleWeightChange(
+                                          ex.id,
+                                          String(baseWorkKg + 2.5)
+                                        )
+                                      }
+                                      title="Você bateu a meta na última sessão! Clique para subir +2.5 kg"
+                                      className="inline-flex items-center gap-0.5 font-mono text-[10px] px-1.5 py-0.5 rounded border border-white text-white bg-black hover:bg-white hover:text-black transition-colors font-semibold"
+                                    >
+                                      <ArrowUpRight className="w-2.5 h-2.5" />
+                                      Subir +2.5kg
+                                    </button>
+                                  )}
                                 </div>
-                              ) : (
-                                <span className="font-mono text-xs text-zinc-600">
-                                  —
-                                </span>
-                              )}
-                            </td>
 
-                            <td className="py-3.5 px-4">
-                              {prepKg !== null ? (
-                                <div className="space-y-0.5">
-                                  <div className="font-mono text-xs font-semibold text-white">
-                                    {formatKg(prepKg)}
-                                  </div>
-                                  <div className="font-mono text-[11px] text-zinc-500">
-                                    {ex.prepLabel}
-                                  </div>
+                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-zinc-500 mt-1">
+                                  <span>{ex.muscleGroup}</span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      startTimerPreset(
+                                        sanitizeRestSeconds(ex.restSeconds, 90)
+                                      )
+                                    }
+                                    title="Iniciar cronômetro de descanso deste exercício"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-800 bg-black text-[10px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
+                                  >
+                                    <Timer className="w-2.5 h-2.5" />
+                                    {sanitizeRestSeconds(ex.restSeconds, 90)}s
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSwapModalOriginalEx(origEx)
+                                    }
+                                    title="Máquina ocupada? Substituir este exercício apenas hoje"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-800 bg-black text-[10px] text-zinc-400 hover:border-zinc-600 hover:text-white transition-colors"
+                                  >
+                                    <ArrowLeftRight className="w-2.5 h-2.5" />
+                                    {isSwapped ? 'Trocar / Original' : 'Substituir hoje'}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleExpandSets(
+                                        ex,
+                                        workKg,
+                                        repsDone
+                                      )
+                                    }
+                                    title="Abrir registro série a série com RIR / RPE"
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors ${
+                                      isExpanded
+                                        ? 'border-white bg-white text-black font-bold'
+                                        : 'border-zinc-800 bg-black text-zinc-400 hover:border-zinc-600 hover:text-white'
+                                    }`}
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronUp className="w-2.5 h-2.5" />
+                                    ) : (
+                                      <ChevronDown className="w-2.5 h-2.5" />
+                                    )}
+                                    Séries ({doneSetsCount}/{totalSetsCount})
+                                  </button>
                                 </div>
-                              ) : (
-                                <span className="font-mono text-xs text-zinc-600">
-                                  —
+                              </td>
+
+                              <td className="py-3.5 px-4">
+                                {warmupKg !== null ? (
+                                  <div className="space-y-0.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-mono text-xs font-semibold text-white">
+                                        {formatKg(warmupKg)}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPlateCalcModal({
+                                            exerciseName: ex.name,
+                                            stageLabel: `Aquecimento (${formatKg(warmupKg)})`,
+                                            targetKg: warmupKg,
+                                            allowApply: false,
+                                          })
+                                        }
+                                        title="Calcular anilhas do aquecimento"
+                                        className="p-0.5 rounded text-zinc-500 hover:text-white"
+                                      >
+                                        <Disc className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                    <div className="font-mono text-[11px] text-zinc-500">
+                                      {ex.warmupLabel}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="font-mono text-xs text-zinc-600">
+                                    —
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="py-3.5 px-4">
+                                {prepKg !== null ? (
+                                  <div className="space-y-0.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-mono text-xs font-semibold text-white">
+                                        {formatKg(prepKg)}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPlateCalcModal({
+                                            exerciseName: ex.name,
+                                            stageLabel: `Preparatória (${formatKg(prepKg)})`,
+                                            targetKg: prepKg,
+                                            allowApply: false,
+                                          })
+                                        }
+                                        title="Calcular anilhas da preparatória"
+                                        className="p-0.5 rounded text-zinc-500 hover:text-white"
+                                      >
+                                        <Disc className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                    <div className="font-mono text-[11px] text-zinc-500">
+                                      {ex.prepLabel}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="font-mono text-xs text-zinc-600">
+                                    —
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="py-3.5 px-4">
+                                <span className="font-mono text-xs text-zinc-300 block">
+                                  {deloadMode
+                                    ? `${effectiveSetsCount}x ${ex.reps} reps (Deload)`
+                                    : ex.validLabel}
                                 </span>
-                              )}
-                            </td>
+                                <span className="font-mono text-[10px] text-zinc-500">
+                                  1RM est.: {topSession1RM} kg
+                                </span>
+                              </td>
 
-                            <td className="py-3.5 px-4">
-                              <span className="font-mono text-xs text-zinc-300">
-                                {ex.validLabel}
-                              </span>
-                            </td>
+                              <td className="py-3.5 px-4">
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={MAX_WEIGHT_KG}
+                                    step={0.5}
+                                    disabled={deloadMode}
+                                    value={workKg}
+                                    onChange={(e) =>
+                                      handleWeightChange(ex.id, e.target.value)
+                                    }
+                                    className="w-20 bg-black border border-zinc-800 rounded-lg px-2 py-1.5 font-mono text-sm font-semibold text-white focus:outline-none focus:border-white disabled:opacity-75"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPlateCalcModal({
+                                        exerciseId: ex.id,
+                                        exerciseName: ex.name,
+                                        stageLabel: deloadMode
+                                          ? 'Carga Deload (-20%)'
+                                          : 'Carga 100% de Trabalho',
+                                        targetKg: workKg,
+                                        allowApply: !deloadMode,
+                                      })
+                                    }
+                                    title="Abrir Calculadora de Anilhas"
+                                    className="p-1.5 rounded-md border border-zinc-800 bg-black text-zinc-400 hover:border-white hover:text-white transition-colors"
+                                  >
+                                    <Disc className="w-3.5 h-3.5" />
+                                  </button>
+                                  <span
+                                    className={`font-mono text-[11px] px-1.5 py-0.5 rounded border ${
+                                      deltaKg > 0
+                                        ? 'border-white bg-white text-black font-bold'
+                                        : deltaKg < 0
+                                          ? 'border-zinc-700 text-zinc-400'
+                                          : 'border-zinc-800 text-zinc-600'
+                                    }`}
+                                  >
+                                    {deltaKg > 0
+                                      ? `+${deltaKg}`
+                                      : deltaKg < 0
+                                        ? `${deltaKg}`
+                                        : '0'}
+                                  </span>
+                                </div>
+                                {deloadMode && (
+                                  <div className="font-mono text-[10px] text-zinc-500 mt-0.5">
+                                    Base 100%: {baseWorkKg} kg
+                                  </div>
+                                )}
+                              </td>
 
-                            <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-2">
+                              <td className="py-3.5 px-4">
                                 <input
                                   type="number"
                                   min={0}
-                                  max={MAX_WEIGHT_KG}
-                                  step={0.5}
-                                  value={workKg}
+                                  max={MAX_REPS}
+                                  step={1}
+                                  value={repsDone}
                                   onChange={(e) =>
-                                    handleWeightChange(ex.id, e.target.value)
+                                    handleRepsChange(ex.id, e.target.value)
                                   }
-                                  className="w-20 bg-black border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono text-sm font-semibold text-white focus:outline-none focus:border-white"
+                                  className="w-16 bg-black border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-white"
                                 />
-                                <span
-                                  className={`font-mono text-[11px] px-1.5 py-0.5 rounded border ${
-                                    deltaKg > 0
-                                      ? 'border-white bg-white text-black font-bold'
-                                      : deltaKg < 0
-                                        ? 'border-zinc-700 text-zinc-400'
-                                        : 'border-zinc-800 text-zinc-600'
-                                  }`}
-                                >
-                                  {deltaKg > 0
-                                    ? `+${deltaKg}`
-                                    : deltaKg < 0
-                                      ? `${deltaKg}`
-                                      : '0'}
-                                </span>
-                              </div>
-                            </td>
+                              </td>
 
-                            <td className="py-3.5 px-4">
-                              <input
-                                type="number"
-                                min={0}
-                                max={MAX_REPS}
-                                step={1}
-                                value={repsDone}
-                                onChange={(e) =>
-                                  handleRepsChange(ex.id, e.target.value)
-                                }
-                                className="w-16 bg-black border border-zinc-800 rounded-lg px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-white"
-                              />
-                            </td>
+                              <td className="py-3.5 px-4 text-right font-mono text-xs text-zinc-300">
+                                {exTonnage.toLocaleString('pt-BR')} kg
+                              </td>
+                            </tr>
 
-                            <td className="py-3.5 px-4 text-right font-mono text-xs text-zinc-300">
-                              {exTonnage.toLocaleString('pt-BR')} kg
-                            </td>
-                          </tr>
+                            {/* Painel expansível: Registro Série a Série + RIR / RPE */}
+                            {isExpanded && (
+                              <tr className="bg-black/70">
+                                <td colSpan={8} className="px-4 py-3.5">
+                                  <div className="border border-zinc-800 bg-zinc-950 rounded-xl p-3.5 space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+                                      <span className="font-mono text-[11px] uppercase tracking-wider text-white font-semibold">
+                                        Registro Série a Série + RIR (Repetições
+                                        na Reserva) — {ex.name}
+                                      </span>
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleAddExtraSet(
+                                              ex,
+                                              workKg,
+                                              repsDone
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-700 bg-black font-mono text-[11px] text-white hover:border-white"
+                                        >
+                                          <Plus className="w-3 h-3" />
+                                          Série Extra
+                                        </button>
+                                        {(daySetEntries?.length ?? 0) > 1 && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleRemoveLastSet(ex)
+                                            }
+                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-800 bg-black font-mono text-[11px] text-zinc-400 hover:text-white"
+                                          >
+                                            <Minus className="w-3 h-3" />
+                                            Remover
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="space-y-1.5">
+                                      {(
+                                        daySetEntries ??
+                                        buildInitialSetEntries(
+                                          ex,
+                                          workKg,
+                                          repsDone
+                                        )
+                                      ).map((setRow, sIdx) => (
+                                        <div
+                                          key={sIdx}
+                                          className={`grid grid-cols-12 items-center gap-2 rounded-lg border px-3 py-2 font-mono text-xs ${
+                                            setRow.done
+                                              ? 'border-zinc-600 bg-zinc-900/70'
+                                              : 'border-zinc-800 bg-black'
+                                          }`}
+                                        >
+                                          <div className="col-span-3 sm:col-span-2 flex items-center gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleToggleSetDone(
+                                                  ex,
+                                                  sIdx,
+                                                  workKg,
+                                                  repsDone
+                                                )
+                                              }
+                                              aria-label={`Marcar ${sIdx + 1}ª série de ${ex.name}`}
+                                              className={`w-5 h-5 rounded border inline-flex items-center justify-center ${
+                                                setRow.done
+                                                  ? 'bg-white text-black border-white'
+                                                  : 'bg-zinc-950 text-transparent border-zinc-700 hover:border-white'
+                                              }`}
+                                            >
+                                              <Check className="w-3 h-3" />
+                                            </button>
+                                            <span className="text-zinc-300 font-semibold">
+                                              {sIdx + 1}ª Série
+                                            </span>
+                                          </div>
+
+                                          <div className="col-span-3 sm:col-span-3 flex items-center gap-1.5">
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              max={MAX_WEIGHT_KG}
+                                              step={0.5}
+                                              value={setRow.kg}
+                                              onChange={(e) =>
+                                                handleUpdateSetEntry(
+                                                  ex,
+                                                  sIdx,
+                                                  {
+                                                    kg: Math.min(
+                                                      MAX_WEIGHT_KG,
+                                                      sanitizeNonNegativeNumber(
+                                                        e.target.value,
+                                                        0
+                                                      )
+                                                    ),
+                                                  },
+                                                  workKg,
+                                                  repsDone
+                                                )
+                                              }
+                                              className="w-18 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-white focus:outline-none focus:border-white"
+                                            />
+                                            <span className="text-zinc-500 text-[11px]">
+                                              kg
+                                            </span>
+                                          </div>
+
+                                          <div className="col-span-3 sm:col-span-2 flex items-center gap-1.5">
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              max={MAX_REPS}
+                                              step={1}
+                                              value={setRow.reps}
+                                              onChange={(e) =>
+                                                handleUpdateSetEntry(
+                                                  ex,
+                                                  sIdx,
+                                                  {
+                                                    reps: Math.min(
+                                                      MAX_REPS,
+                                                      sanitizeNonNegativeNumber(
+                                                        e.target.value,
+                                                        0,
+                                                        true
+                                                      )
+                                                    ),
+                                                  },
+                                                  workKg,
+                                                  repsDone
+                                                )
+                                              }
+                                              className="w-14 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-white focus:outline-none focus:border-white"
+                                            />
+                                            <span className="text-zinc-500 text-[11px]">
+                                              reps
+                                            </span>
+                                          </div>
+
+                                          <div className="col-span-3 sm:col-span-3">
+                                            <select
+                                              aria-label={`RIR da ${sIdx + 1}ª série`}
+                                              value={
+                                                setRow.rir === null
+                                                  ? ''
+                                                  : String(setRow.rir)
+                                              }
+                                              onChange={(e) => {
+                                                const v = e.target.value;
+                                                const nextRir: RirValue | null =
+                                                  v === '0'
+                                                    ? 0
+                                                    : v === '1'
+                                                      ? 1
+                                                      : v === '2'
+                                                        ? 2
+                                                        : v === '3'
+                                                          ? 3
+                                                          : null;
+                                                handleUpdateSetEntry(
+                                                  ex,
+                                                  sIdx,
+                                                  { rir: nextRir },
+                                                  workKg,
+                                                  repsDone
+                                                );
+                                              }}
+                                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-white"
+                                            >
+                                              <option value="">RIR —</option>
+                                              <option value="0">
+                                                Falha • RIR 0 (RPE 10)
+                                              </option>
+                                              <option value="1">
+                                                RIR 1 (RPE 9)
+                                              </option>
+                                              <option value="2">
+                                                RIR 2 (RPE 8)
+                                              </option>
+                                              <option value="3">
+                                                RIR 3+ (RPE ≤7)
+                                              </option>
+                                            </select>
+                                          </div>
+
+                                          <div className="hidden sm:block sm:col-span-2 text-right text-[11px] text-zinc-400">
+                                            1RM:{' '}
+                                            {estimateOneRepMax(
+                                              setRow.kg,
+                                              setRow.reps
+                                            )}{' '}
+                                            kg
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -2903,6 +4192,9 @@ export default function FitHubMonoPage() {
               onDeletePlan={handleDeletePlan}
               onCreateCustomCatalogExercise={handleCreateCustomCatalogExercise}
               onGoToImporter={() => setActiveTab('config')}
+              onOpenSharePlan={(planId) =>
+                setShareModalState({ open: true, planId })
+              }
             />
           </section>
         )}
@@ -3036,9 +4328,16 @@ export default function FitHubMonoPage() {
               <div className="border border-zinc-800 bg-zinc-950 rounded-xl p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div>
-                    <h2 className="text-base font-semibold text-white">
-                      Evolução de Carga (kg)
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-base font-semibold text-white">
+                        Evolução de Carga (kg)
+                      </h2>
+                      {analytics.max1RMSelected > 0 && (
+                        <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-white text-black font-bold">
+                          1RM MÁX: {analytics.max1RMSelected} kg
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-zinc-400">
                       Progressão histórica do exercício selecionado.
                     </p>
@@ -3177,6 +4476,206 @@ export default function FitHubMonoPage() {
                   </ResponsiveContainer>
                 </div>
               </div>
+            </div>
+
+            {/* Evolução Corporal & Relação Peso × Força (1RM) */}
+            <div className="border border-zinc-800 bg-zinc-950 rounded-xl p-5 space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-white" />
+                    <h2 className="text-base font-semibold text-white">
+                      Evolução Corporal &amp; Relação Peso × Força (1RM)
+                    </h2>
+                  </div>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Registre seu peso corporal (kg) e acompanhe a evolução junto
+                    com sua força máxima estimada.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                  <span className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-black text-zinc-300">
+                    Peso Atual:{' '}
+                    <strong className="text-white">
+                      {analytics.currentBodyWeight !== null
+                        ? `${analytics.currentBodyWeight} kg`
+                        : '—'}
+                    </strong>
+                  </span>
+                  {analytics.currentBodyWeight !== null && (
+                    <span className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-black text-zinc-300">
+                      Variação:{' '}
+                      <strong className="text-white">
+                        {analytics.bodyWeightDelta > 0
+                          ? `+${analytics.bodyWeightDelta} kg`
+                          : `${analytics.bodyWeightDelta} kg`}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleAddBodyWeightLog(e)}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end border border-zinc-800 bg-black rounded-xl p-3.5"
+              >
+                <div className="sm:col-span-3">
+                  <label
+                    htmlFor="bw-date-input"
+                    className="block font-mono text-[10px] uppercase text-zinc-400 mb-1"
+                  >
+                    Data
+                  </label>
+                  <input
+                    id="bw-date-input"
+                    type="date"
+                    required
+                    value={bwDateInput}
+                    onChange={(e) => setBwDateInput(e.target.value)}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 font-mono text-xs text-white focus:outline-none focus:border-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label
+                    htmlFor="bw-weight-input"
+                    className="block font-mono text-[10px] uppercase text-zinc-400 mb-1"
+                  >
+                    Peso Corporal (kg) *
+                  </label>
+                  <input
+                    id="bw-weight-input"
+                    type="number"
+                    required
+                    min={MIN_BODY_WEIGHT_KG}
+                    max={MAX_BODY_WEIGHT_KG}
+                    step={0.1}
+                    value={bwWeightInput}
+                    onChange={(e) => setBwWeightInput(e.target.value)}
+                    placeholder="Ex: 78.5"
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 font-mono text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label
+                    htmlFor="bw-notes-input"
+                    className="block font-mono text-[10px] uppercase text-zinc-400 mb-1"
+                  >
+                    Observação (opcional)
+                  </label>
+                  <input
+                    id="bw-notes-input"
+                    type="text"
+                    maxLength={200}
+                    value={bwNotesInput}
+                    onChange={(e) => setBwNotesInput(e.target.value)}
+                    placeholder="Ex: Em jejum pela manhã"
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 text-xs text-white placeholder:text-zinc-600 focus:outline-none focus:border-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    className="w-full py-2 px-3 rounded-lg bg-white text-black font-medium text-xs hover:bg-zinc-200 transition-colors"
+                  >
+                    Salvar Peso
+                  </button>
+                </div>
+              </form>
+
+              {analytics.bodyWeightChartData.length > 0 ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  <div className="lg:col-span-8 h-56 border border-zinc-800 bg-black rounded-xl p-3">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart
+                        data={analytics.bodyWeightChartData}
+                        margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+                      >
+                        <CartesianGrid
+                          stroke={chartTheme.grid}
+                          strokeDasharray="3 3"
+                        />
+                        <XAxis
+                          dataKey="date"
+                          stroke={chartTheme.axis}
+                          tick={{ fill: chartTheme.tick, fontSize: 11 }}
+                        />
+                        <YAxis
+                          stroke={chartTheme.axis}
+                          tick={{ fill: chartTheme.tick, fontSize: 11 }}
+                        />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: chartTheme.tooltipBg,
+                            borderColor: chartTheme.tooltipBorder,
+                            borderRadius: '8px',
+                            color: chartTheme.tooltipText,
+                            fontSize: '12px',
+                          }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="pesoCorporal"
+                          name="Peso Corporal (kg)"
+                          stroke={chartTheme.lineStroke}
+                          strokeWidth={2}
+                          fill="url(#monoWeightGradient)"
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="forca1RM"
+                          name={`1RM (${effectiveChartExercise?.name ?? 'Exercício'})`}
+                          stroke={chartTheme.tick}
+                          strokeDasharray="4 4"
+                          strokeWidth={1.5}
+                          fillOpacity={0}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+
+                  <div className="lg:col-span-4 border border-zinc-800 bg-black rounded-xl p-3 max-h-56 overflow-y-auto divide-y divide-zinc-800/80">
+                    {analytics.sortedBodyWeightDesc.map((bw) => (
+                      <div
+                        key={bw.log_date}
+                        className="flex items-center justify-between gap-2 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono text-white font-semibold">
+                            {bw.weight_kg} kg{' '}
+                            <span className="text-zinc-500 font-normal">
+                              • {formatDateBr(bw.log_date)}
+                            </span>
+                          </div>
+                          {bw.notes && (
+                            <div className="text-[11px] text-zinc-400 truncate">
+                              {bw.notes}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteBodyWeightLog(bw.log_date)
+                          }
+                          aria-label={`Excluir pesagem de ${formatDateBr(bw.log_date)}`}
+                          className="p-1 text-zinc-500 hover:text-white shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <p className="font-mono text-xs text-zinc-500 text-center py-4 border border-dashed border-zinc-800 rounded-lg">
+                  Nenhuma pesagem registrada ainda. Insira seu peso corporal
+                  acima para gerar o gráfico comparativo Peso × Força.
+                </p>
+              )}
             </div>
 
             {/* Diário Histórico */}
@@ -3417,92 +4916,79 @@ export default function FitHubMonoPage() {
         )}
       </main>
 
-      {/* Cronômetro de Descanso Flutuante */}
-      {timerOpen && (
-        <aside className="fixed bottom-4 right-4 z-50 w-72 border border-zinc-700 bg-zinc-950 rounded-xl p-4 shadow-2xl space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Timer className="w-4 h-4 text-white" />
-              <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">
-                Descanso
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setTimerRunning(false);
-                setTimerOpen(false);
-              }}
-              aria-label="Fechar cronômetro"
-              className="text-zinc-500 hover:text-white"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+      {/* Cronômetro Real de Academia (Timestamp Exato + Som/Vibração + Tela Acesa) */}
+      <RestTimer
+        open={timerOpen}
+        running={timerRunning}
+        seconds={timerSeconds}
+        initialSeconds={timerInitial}
+        endTimeMs={timerEndTimeMs}
+        wakeLockActive={wakeLockActive}
+        wakeLockSupported={wakeLockSupported}
+        onClose={() => {
+          setTimerRunning(false);
+          setTimerEndTimeMs(null);
+          setTimerOpen(false);
+        }}
+        onStartPreset={startTimerPreset}
+        onAddSeconds={handleTimerAddSeconds}
+        onTogglePause={handleTimerTogglePause}
+        onReset={handleTimerReset}
+        onSyncRemaining={handleTimerSyncRemaining}
+        onToggleWakeLock={() => void handleToggleWakeLock()}
+      />
 
-          <div className="font-mono text-4xl font-bold tracking-tight text-center text-white py-1">
-            {formatTimerSeconds(timerSeconds)}
-          </div>
+      {/* Modal: Calculadora de Anilhas Integrada */}
+      {plateCalcModal && (
+        <PlateCalculatorModal
+          exerciseName={plateCalcModal.exerciseName}
+          stageLabel={plateCalcModal.stageLabel}
+          initialTargetKg={plateCalcModal.targetKg}
+          onApplyWeight={
+            plateCalcModal.allowApply && plateCalcModal.exerciseId
+              ? (newKg) =>
+                  handleWeightChange(
+                    plateCalcModal.exerciseId as string,
+                    String(newKg)
+                  )
+              : undefined
+          }
+          onClose={() => setPlateCalcModal(null)}
+        />
+      )}
 
-          <div className="grid grid-cols-3 gap-1.5">
-            <button
-              type="button"
-              onClick={() => startTimerPreset(90)}
-              className="py-1.5 rounded-md border border-zinc-800 bg-zinc-900 font-mono text-xs text-white hover:border-white"
-            >
-              90s
-            </button>
-            <button
-              type="button"
-              onClick={() => startTimerPreset(120)}
-              className="py-1.5 rounded-md border border-zinc-800 bg-zinc-900 font-mono text-xs text-white hover:border-white"
-            >
-              120s
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTimerSeconds((prev) => prev + 30);
-                setTimerRunning(true);
-              }}
-              className="py-1.5 rounded-md border border-zinc-800 bg-zinc-900 font-mono text-xs text-white hover:border-white inline-flex items-center justify-center gap-1"
-            >
-              <Plus className="w-3 h-3" />
-              30s
-            </button>
-          </div>
+      {/* Modal: Máquina Ocupada (Substituição Equivalente Hoje) */}
+      {swapModalOriginalEx && (
+        <ExerciseSwapModal
+          originalExercise={swapModalOriginalEx}
+          currentActiveExercise={
+            swapsByDate[selectedDate]?.[swapModalOriginalEx.id] ??
+            swapModalOriginalEx
+          }
+          isCurrentlySwapped={Boolean(
+            swapsByDate[selectedDate]?.[swapModalOriginalEx.id]
+          )}
+          catalog={fullCatalog}
+          onSelectSubstitute={(item) =>
+            handleSelectDailySubstitute(swapModalOriginalEx, item)
+          }
+          onRestoreOriginal={() =>
+            handleRestoreOriginalExercise(swapModalOriginalEx.id)
+          }
+          onClose={() => setSwapModalOriginalEx(null)}
+        />
+      )}
 
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => setTimerRunning((prev) => !prev)}
-              className="py-2 rounded-md bg-white text-black font-medium text-xs hover:bg-zinc-200 inline-flex items-center justify-center gap-1.5"
-            >
-              {timerRunning ? (
-                <>
-                  <Pause className="w-3.5 h-3.5" />
-                  Pausar
-                </>
-              ) : (
-                <>
-                  <Play className="w-3.5 h-3.5" />
-                  Iniciar
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTimerRunning(false);
-                setTimerSeconds(timerInitial);
-              }}
-              className="py-2 rounded-md border border-zinc-800 bg-zinc-900 text-zinc-300 font-medium text-xs hover:text-white inline-flex items-center justify-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Zerar
-            </button>
-          </div>
-        </aside>
+      {/* Modal: Compartilhamento de Treino Semanal via Link & QR Code */}
+      {shareModalState.open && (
+        <SharePlanModal
+          plans={weeklyPlans}
+          defaultPlanId={shareModalState.planId ?? activePlan.id}
+          weights={weights}
+          initialIncomingToken={shareModalState.incomingToken}
+          onImportSharedPlan={handleImportSharedPlan}
+          onClose={() => setShareModalState({ open: false })}
+        />
       )}
     </div>
   );

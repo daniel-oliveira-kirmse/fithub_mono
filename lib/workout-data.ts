@@ -5,6 +5,7 @@ import {
   slugifyText,
 } from './exercise-catalog';
 import {
+  MAX_BODY_WEIGHT_KG,
   MAX_NAME_LENGTH,
   MAX_NOTES_LENGTH,
   MAX_REPS,
@@ -13,6 +14,7 @@ import {
   MAX_TITLE_LENGTH,
   MAX_TONNAGE_KG,
   MAX_WEIGHT_KG,
+  MIN_BODY_WEIGHT_KG,
   isDangerousObjectKey,
   sanitizeTextField,
 } from './security';
@@ -102,6 +104,34 @@ export interface ExerciseLog {
   created_at?: string;
 }
 
+export type RirValue = 0 | 1 | 2 | 3;
+
+export interface SetEntry {
+  setNumber: number;
+  kg: number;
+  reps: number;
+  rir: RirValue | null;
+  done: boolean;
+}
+
+export interface BodyWeightLog {
+  id?: string;
+  log_date: string;
+  weight_kg: number;
+  notes?: string | null;
+  created_at?: string;
+}
+
+export interface PlateBreakdown {
+  targetKg: number;
+  barKg: number;
+  sides: 1 | 2;
+  weightPerSide: number;
+  platesPerSide: { plate: number; count: number }[];
+  achievedTotalKg: number;
+  remainderKg: number;
+}
+
 export interface BackupPayload {
   version: string;
   exportedAt: string;
@@ -113,6 +143,8 @@ export interface BackupPayload {
   weights: Record<string, number>;
   attendanceLogs: AttendanceLog[];
   exerciseLogs: ExerciseLog[];
+  bodyWeightLogs?: BodyWeightLog[];
+  setLogsByDate?: Record<string, Record<string, SetEntry[]>>;
 }
 
 export const WORKOUT_CODES: WorkoutCode[] = [
@@ -1798,10 +1830,17 @@ export function validateAndSanitizeBackup(raw: unknown): {
     });
   }
 
+  const sanitizedBodyWeights = validateAndSanitizeBodyWeightLogs(
+    obj.bodyWeightLogs
+  );
+  const sanitizedSetLogsByDate = validateAndSanitizeSetLogsByDate(
+    obj.setLogsByDate
+  );
+
   return {
     valid: true,
     data: {
-      version: typeof obj.version === 'string' ? obj.version : '3.0',
+      version: typeof obj.version === 'string' ? obj.version : '3.1',
       exportedAt:
         typeof obj.exportedAt === 'string'
           ? obj.exportedAt
@@ -1815,6 +1854,166 @@ export function validateAndSanitizeBackup(raw: unknown): {
       weights: sanitizedWeights,
       attendanceLogs: sanitizedAttendance,
       exerciseLogs: sanitizedExercises,
+      bodyWeightLogs:
+        sanitizedBodyWeights.length > 0 ? sanitizedBodyWeights : undefined,
+      setLogsByDate:
+        Object.keys(sanitizedSetLogsByDate).length > 0
+          ? sanitizedSetLogsByDate
+          : undefined,
     },
   };
+}
+
+export function estimateOneRepMax(weightKg: number, reps: number): number {
+  const w = sanitizeNonNegativeNumber(weightKg, 0);
+  const r = sanitizeNonNegativeNumber(reps, 0, true);
+  if (w <= 0 || r <= 0) return 0;
+  if (r === 1) return w;
+  // Fórmula de Epley limitada a 30 reps para evitar distorção em altas repetições
+  const cappedReps = Math.min(30, r);
+  return Math.round(w * (1 + cappedReps / 30) * 10) / 10;
+}
+
+export function applyDeloadWeight(weightKg: number, factor = 0.8): number {
+  const safe = sanitizeNonNegativeNumber(weightKg, 0);
+  if (safe <= 0) return 0;
+  return Math.round(safe * factor * 2) / 2;
+}
+
+export function calculatePlateBreakdown(
+  targetKg: number,
+  barKg: number,
+  sides: 1 | 2 = 2,
+  availablePlates: number[] = [25, 20, 15, 10, 5, 2.5, 1.25]
+): PlateBreakdown {
+  const safeTarget = Math.min(
+    MAX_WEIGHT_KG,
+    sanitizeNonNegativeNumber(targetKg, 0)
+  );
+  const safeBar = Math.min(200, sanitizeNonNegativeNumber(barKg, 0));
+  const netKg = Math.max(0, safeTarget - safeBar);
+  const perSide = netKg / sides;
+
+  let remaining = Math.round(perSide * 1000) / 1000;
+  const sortedPlates = [...availablePlates]
+    .filter((p) => p > 0)
+    .sort((a, b) => b - a);
+  const platesPerSide: { plate: number; count: number }[] = [];
+
+  for (const plate of sortedPlates) {
+    if (remaining + 0.001 < plate) continue;
+    const count = Math.floor((remaining + 0.001) / plate);
+    if (count > 0) {
+      platesPerSide.push({ plate, count });
+      remaining = Math.max(0, Math.round((remaining - count * plate) * 1000) / 1000);
+    }
+  }
+
+  const loadedPerSide = platesPerSide.reduce(
+    (acc, p) => acc + p.plate * p.count,
+    0
+  );
+  const achievedTotalKg =
+    safeTarget <= safeBar
+      ? safeTarget
+      : Math.round((safeBar + loadedPerSide * sides) * 100) / 100;
+  const remainderKg = Math.max(
+    0,
+    Math.round((safeTarget - achievedTotalKg) * 100) / 100
+  );
+
+  return {
+    targetKg: safeTarget,
+    barKg: safeBar,
+    sides,
+    weightPerSide: Math.round(perSide * 100) / 100,
+    platesPerSide,
+    achievedTotalKg,
+    remainderKg,
+  };
+}
+
+export function validateAndSanitizeBodyWeightLogs(
+  raw: unknown
+): BodyWeightLog[] {
+  if (!Array.isArray(raw)) return [];
+  const byDate = new Map<string, BodyWeightLog>();
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    if (!isValidDateIso(row.log_date)) continue;
+    const weight = sanitizeNonNegativeNumber(row.weight_kg, 0);
+    if (weight < MIN_BODY_WEIGHT_KG || weight > MAX_BODY_WEIGHT_KG) continue;
+    const notes =
+      typeof row.notes === 'string'
+        ? sanitizeTextField(row.notes, 500, '') || null
+        : null;
+    byDate.set(row.log_date, {
+      id:
+        typeof row.id === 'string'
+          ? sanitizeTextField(row.id, 80, '') || undefined
+          : undefined,
+      log_date: row.log_date,
+      weight_kg: Math.round(weight * 10) / 10,
+      notes,
+      created_at:
+        typeof row.created_at === 'string'
+          ? sanitizeTextField(row.created_at, 40, '') || undefined
+          : undefined,
+    });
+  }
+
+  return Array.from(byDate.values()).sort((a, b) =>
+    a.log_date.localeCompare(b.log_date)
+  );
+}
+
+export function validateAndSanitizeSetLogsByDate(
+  raw: unknown
+): Record<string, Record<string, SetEntry[]>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, Record<string, SetEntry[]>> = {};
+
+  for (const [dateKey, dayVal] of Object.entries(
+    raw as Record<string, unknown>
+  )) {
+    if (!isValidDateIso(dateKey) || isDangerousObjectKey(dateKey)) continue;
+    if (!dayVal || typeof dayVal !== 'object' || Array.isArray(dayVal)) continue;
+
+    const cleanDay: Record<string, SetEntry[]> = {};
+    for (const [exId, setsVal] of Object.entries(
+      dayVal as Record<string, unknown>
+    )) {
+      if (!exId || isDangerousObjectKey(exId) || !Array.isArray(setsVal)) {
+        continue;
+      }
+      const cleanSets: SetEntry[] = [];
+      for (let i = 0; i < Math.min(setsVal.length, MAX_SETS); i += 1) {
+        const s = setsVal[i];
+        if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+        const sr = s as Record<string, unknown>;
+        const rawRir = sr.rir;
+        const rir: RirValue | null =
+          rawRir === 0 || rawRir === 1 || rawRir === 2 || rawRir === 3
+            ? rawRir
+            : null;
+        cleanSets.push({
+          setNumber: i + 1,
+          kg: Math.min(MAX_WEIGHT_KG, sanitizeNonNegativeNumber(sr.kg, 0)),
+          reps: Math.min(MAX_REPS, sanitizeNonNegativeNumber(sr.reps, 0, true)),
+          rir,
+          done: Boolean(sr.done),
+        });
+      }
+      if (cleanSets.length > 0) {
+        cleanDay[exId] = cleanSets;
+      }
+    }
+    if (Object.keys(cleanDay).length > 0) {
+      result[dateKey] = cleanDay;
+    }
+  }
+
+  return result;
 }

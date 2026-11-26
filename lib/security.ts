@@ -9,6 +9,8 @@ export const MAX_WEIGHT_KG = 2000;
 export const MAX_REPS = 1000;
 export const MAX_SETS = 100;
 export const MAX_TONNAGE_KG = 20_000_000;
+export const MIN_BODY_WEIGHT_KG = 20;
+export const MAX_BODY_WEIGHT_KG = 400;
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
