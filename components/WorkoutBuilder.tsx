@@ -25,6 +25,16 @@ import {
   slugifyText,
 } from '@/lib/exercise-catalog';
 import {
+  MAX_NAME_LENGTH,
+  MAX_REPS,
+  MAX_SETS,
+  MAX_SUBTITLE_LENGTH,
+  MAX_TITLE_LENGTH,
+  MAX_WEIGHT_KG,
+  generateSecureCustomExerciseId,
+  sanitizeTextField,
+} from '@/lib/security';
+import {
   DAYS_OF_WEEK,
   type DayOfWeekKey,
   type ExerciseDefinition,
@@ -677,15 +687,24 @@ export default function WorkoutBuilder({
       if (ex.id !== exerciseId) return ex;
       const sets =
         patch.sets !== undefined
-          ? Math.max(1, sanitizeNonNegativeNumber(patch.sets, ex.sets, true))
+          ? Math.min(
+              MAX_SETS,
+              Math.max(1, sanitizeNonNegativeNumber(patch.sets, ex.sets, true))
+            )
           : ex.sets;
       const reps =
         patch.reps !== undefined
-          ? Math.max(1, sanitizeNonNegativeNumber(patch.reps, ex.reps, true))
+          ? Math.min(
+              MAX_REPS,
+              Math.max(1, sanitizeNonNegativeNumber(patch.reps, ex.reps, true))
+            )
           : ex.reps;
       const defaultKg =
         patch.defaultKg !== undefined
-          ? sanitizeNonNegativeNumber(patch.defaultKg, ex.defaultKg)
+          ? Math.min(
+              MAX_WEIGHT_KG,
+              sanitizeNonNegativeNumber(patch.defaultKg, ex.defaultKg)
+            )
           : ex.defaultKg;
       const restSeconds =
         patch.restSeconds !== undefined
@@ -730,16 +749,13 @@ export default function WorkoutBuilder({
 
   const handleCreateCustomExercise = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedName = customExName.trim();
+    const trimmedName = sanitizeTextField(customExName, MAX_NAME_LENGTH, '');
     if (!trimmedName) return;
 
-    const baseId = `custom-${slugifyText(trimmedName)}`;
     const existingCatalogIds = new Set(catalog.map((c) => c.id));
-    let uniqueId = baseId;
-    let count = 2;
+    let uniqueId = generateSecureCustomExerciseId();
     while (existingCatalogIds.has(uniqueId)) {
-      uniqueId = `${baseId}-${count}`;
-      count += 1;
+      uniqueId = generateSecureCustomExerciseId();
     }
 
     const newItem: ExerciseCatalogItem = {
@@ -747,13 +763,13 @@ export default function WorkoutBuilder({
       name: trimmedName,
       muscleGroup: customExMuscle,
       equipment: customExEquipment,
-      defaultSets: Math.max(
-        1,
-        sanitizeNonNegativeNumber(customExSets, 3, true)
+      defaultSets: Math.min(
+        MAX_SETS,
+        Math.max(1, sanitizeNonNegativeNumber(customExSets, 3, true))
       ),
-      defaultReps: Math.max(
-        1,
-        sanitizeNonNegativeNumber(customExReps, 10, true)
+      defaultReps: Math.min(
+        MAX_REPS,
+        Math.max(1, sanitizeNonNegativeNumber(customExReps, 10, true))
       ),
       defaultWarmupPct: null,
       defaultPrepPct: null,
@@ -898,6 +914,7 @@ export default function WorkoutBuilder({
                 <input
                   type="text"
                   required
+                  maxLength={MAX_TITLE_LENGTH}
                   value={newPlanName}
                   onChange={(e) => setNewPlanName(e.target.value)}
                   placeholder="Ex: Treino Hipertrofia PPL, Ficha da Ana"
@@ -911,6 +928,7 @@ export default function WorkoutBuilder({
                 </label>
                 <input
                   type="text"
+                  maxLength={MAX_SUBTITLE_LENGTH}
                   value={newPlanDesc}
                   onChange={(e) => setNewPlanDesc(e.target.value)}
                   placeholder="Ex: 5 dias de treino + 2 descansos"
@@ -994,6 +1012,7 @@ export default function WorkoutBuilder({
               </label>
               <input
                 type="text"
+                maxLength={MAX_TITLE_LENGTH}
                 value={effectivePlan.name}
                 onChange={(e) => handlePlanMetaChange('name', e.target.value)}
                 className="w-full bg-black border border-zinc-800 rounded-lg px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-white"
@@ -1006,6 +1025,7 @@ export default function WorkoutBuilder({
               </label>
               <input
                 type="text"
+                maxLength={MAX_SUBTITLE_LENGTH}
                 value={effectivePlan.description}
                 onChange={(e) =>
                   handlePlanMetaChange('description', e.target.value)
@@ -1294,6 +1314,7 @@ export default function WorkoutBuilder({
                   </label>
                   <input
                     type="text"
+                    maxLength={MAX_TITLE_LENGTH}
                     value={activeDayWorkout.title}
                     onChange={(e) =>
                       handleDayWorkoutMetaChange('title', e.target.value)
@@ -1308,6 +1329,7 @@ export default function WorkoutBuilder({
                   </label>
                   <input
                     type="text"
+                    maxLength={MAX_SUBTITLE_LENGTH}
                     value={activeDayWorkout.subtitle}
                     onChange={(e) =>
                       handleDayWorkoutMetaChange('subtitle', e.target.value)
@@ -1462,6 +1484,7 @@ export default function WorkoutBuilder({
                                 <input
                                   type="number"
                                   min={1}
+                                  max={MAX_SETS}
                                   step={1}
                                   aria-label={`Séries de ${ex.name}`}
                                   value={ex.sets}
@@ -1485,6 +1508,7 @@ export default function WorkoutBuilder({
                                 <input
                                   type="number"
                                   min={1}
+                                  max={MAX_REPS}
                                   step={1}
                                   aria-label={`Repetições de ${ex.name}`}
                                   value={ex.reps}
@@ -1508,6 +1532,7 @@ export default function WorkoutBuilder({
                                 <input
                                   type="number"
                                   min={0}
+                                  max={MAX_WEIGHT_KG}
                                   step={0.5}
                                   aria-label={`Carga de ${ex.name}`}
                                   value={currentKg}
@@ -1650,6 +1675,7 @@ export default function WorkoutBuilder({
                       <input
                         type="text"
                         required
+                        maxLength={MAX_NAME_LENGTH}
                         value={customExName}
                         onChange={(e) => setCustomExName(e.target.value)}
                         placeholder="Nome do exercício (ex: Supino Guilhotina)"
@@ -1690,6 +1716,7 @@ export default function WorkoutBuilder({
                           <input
                             type="number"
                             min={1}
+                            max={MAX_SETS}
                             value={customExSets}
                             onChange={(e) => setCustomExSets(e.target.value)}
                             className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 font-mono text-xs text-white focus:outline-none focus:border-white"
@@ -1702,6 +1729,7 @@ export default function WorkoutBuilder({
                           <input
                             type="number"
                             min={1}
+                            max={MAX_REPS}
                             value={customExReps}
                             onChange={(e) => setCustomExReps(e.target.value)}
                             className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 font-mono text-xs text-white focus:outline-none focus:border-white"
@@ -1714,6 +1742,7 @@ export default function WorkoutBuilder({
                           <input
                             type="number"
                             min={0}
+                            max={600}
                             value={customExRest}
                             onChange={(e) => setCustomExRest(e.target.value)}
                             className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 font-mono text-xs text-white focus:outline-none focus:border-white"

@@ -4,6 +4,18 @@ import {
   normalizeSearchText,
   slugifyText,
 } from './exercise-catalog';
+import {
+  MAX_NAME_LENGTH,
+  MAX_NOTES_LENGTH,
+  MAX_REPS,
+  MAX_SETS,
+  MAX_SUBTITLE_LENGTH,
+  MAX_TITLE_LENGTH,
+  MAX_TONNAGE_KG,
+  MAX_WEIGHT_KG,
+  isDangerousObjectKey,
+  sanitizeTextField,
+} from './security';
 
 export type WorkoutCode = string;
 
@@ -1185,11 +1197,16 @@ export function validateAndSanitizeSchedule(
   const sanitizedSchedule: ScheduleMap = { ...DEFAULT_SCHEDULE };
   for (const day of DAYS_OF_WEEK) {
     const val = rawSchedule[day.key];
-    if (!isValidWorkoutCode(val)) {
+    if (!isValidWorkoutCode(val) || isDangerousObjectKey(val.trim())) {
       return null;
     }
     const normalized = normalizeWorkoutCode(val);
-    sanitizedSchedule[day.key] = workouts[normalized] ? normalized : REST_CODE;
+    sanitizedSchedule[day.key] = Object.prototype.hasOwnProperty.call(
+      workouts,
+      normalized
+    )
+      ? normalized
+      : REST_CODE;
   }
   return sanitizedSchedule;
 }
@@ -1203,20 +1220,21 @@ export function validateAndSanitizeWorkouts(raw: unknown): WorkoutsMap | null {
   const sanitized: WorkoutsMap = {};
 
   for (const [rawCode, rawDef] of Object.entries(obj)) {
+    if (isDangerousObjectKey(rawCode)) continue;
     if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) {
       continue;
     }
     const code = normalizeWorkoutCode(rawCode);
+    if (isDangerousObjectKey(code)) continue;
     const def = rawDef as Record<string, unknown>;
-    const title =
-      typeof def.title === 'string' && def.title.trim()
-        ? def.title.trim()
-        : code === REST_CODE
-          ? 'DESCANSO'
-          : `TREINO ${code}`;
+    const title = sanitizeTextField(
+      def.title,
+      MAX_TITLE_LENGTH,
+      code === REST_CODE ? 'DESCANSO' : `TREINO ${code}`
+    );
     const subtitle =
       typeof def.subtitle === 'string'
-        ? def.subtitle.trim()
+        ? sanitizeTextField(def.subtitle, MAX_SUBTITLE_LENGTH, '')
         : code === REST_CODE
           ? 'Recuperação Ativa & Regeneração Muscular'
           : 'Treino Personalizado';
@@ -1230,60 +1248,69 @@ export function validateAndSanitizeWorkouts(raw: unknown): WorkoutsMap | null {
         continue;
       }
       const ex = rawEx as Record<string, unknown>;
-      const name =
-        typeof ex.name === 'string' && ex.name.trim() ? ex.name.trim() : '';
+      const name = sanitizeTextField(ex.name, MAX_NAME_LENGTH, '');
       if (!name) continue;
 
+      const rawExId = sanitizeTextField(ex.id, 160, '');
       const baseId =
-        typeof ex.id === 'string' && ex.id.trim()
-          ? ex.id.trim()
+        rawExId && !isDangerousObjectKey(rawExId)
+          ? rawExId
           : `${slugifyText(code)}-${slugifyText(name)}`;
       let uniqueId = baseId;
       let idx = 2;
-      while (seenIds.has(uniqueId)) {
+      while (seenIds.has(uniqueId) || isDangerousObjectKey(uniqueId)) {
         uniqueId = `${baseId}-${idx}`;
         idx += 1;
       }
       seenIds.add(uniqueId);
 
-      const sets = Math.max(1, sanitizeNonNegativeNumber(ex.sets, 3, true));
-      const reps = Math.max(1, sanitizeNonNegativeNumber(ex.reps, 10, true));
-      const defaultKg = sanitizeNonNegativeNumber(ex.defaultKg, 20);
+      const sets = Math.min(
+        MAX_SETS,
+        Math.max(1, sanitizeNonNegativeNumber(ex.sets, 3, true))
+      );
+      const reps = Math.min(
+        MAX_REPS,
+        Math.max(1, sanitizeNonNegativeNumber(ex.reps, 10, true))
+      );
+      const defaultKg = Math.min(
+        MAX_WEIGHT_KG,
+        sanitizeNonNegativeNumber(ex.defaultKg, 20)
+      );
       const warmupPct = sanitizeNullablePct(ex.warmupPct);
       const prepPct = sanitizeNullablePct(ex.prepPct);
 
       exercises.push({
         id: uniqueId,
         name,
-        muscleGroup:
-          typeof ex.muscleGroup === 'string' && ex.muscleGroup.trim()
-            ? ex.muscleGroup.trim()
-            : 'Geral',
-        warmupLabel:
-          typeof ex.warmupLabel === 'string' && ex.warmupLabel.trim()
-            ? ex.warmupLabel.trim()
-            : buildWarmupLabel(warmupPct),
+        muscleGroup: sanitizeTextField(ex.muscleGroup, 60, 'Geral'),
+        warmupLabel: sanitizeTextField(
+          ex.warmupLabel,
+          MAX_SUBTITLE_LENGTH,
+          buildWarmupLabel(warmupPct)
+        ),
         warmupPct,
-        prepLabel:
-          typeof ex.prepLabel === 'string' && ex.prepLabel.trim()
-            ? ex.prepLabel.trim()
-            : buildPrepLabel(prepPct),
+        prepLabel: sanitizeTextField(
+          ex.prepLabel,
+          MAX_SUBTITLE_LENGTH,
+          buildPrepLabel(prepPct)
+        ),
         prepPct,
-        validLabel:
-          typeof ex.validLabel === 'string' && ex.validLabel.trim()
-            ? ex.validLabel.trim()
-            : buildValidLabel(sets, reps),
+        validLabel: sanitizeTextField(
+          ex.validLabel,
+          MAX_SUBTITLE_LENGTH,
+          buildValidLabel(sets, reps)
+        ),
         sets,
         reps,
         defaultKg,
         restSeconds: sanitizeRestSeconds(ex.restSeconds, 90),
         catalogId:
           typeof ex.catalogId === 'string' && ex.catalogId.trim()
-            ? ex.catalogId.trim()
+            ? sanitizeTextField(ex.catalogId, 160, '') || undefined
             : undefined,
         equipment:
           typeof ex.equipment === 'string' && ex.equipment.trim()
-            ? ex.equipment.trim()
+            ? sanitizeTextField(ex.equipment, 60, '') || undefined
             : undefined,
       });
     }
@@ -1313,35 +1340,29 @@ export function validateAndSanitizeCatalogItems(
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const row = entry as Record<string, unknown>;
-    const name =
-      typeof row.name === 'string' && row.name.trim() ? row.name.trim() : '';
+    const name = sanitizeTextField(row.name, MAX_NAME_LENGTH, '');
     if (!name) continue;
 
+    const rawId = sanitizeTextField(row.id, 160, '');
     const id =
-      typeof row.id === 'string' && row.id.trim()
-        ? row.id.trim()
+      rawId && !isDangerousObjectKey(rawId)
+        ? rawId
         : `custom-${slugifyText(name)}`;
-    if (seen.has(id)) continue;
+    if (seen.has(id) || isDangerousObjectKey(id)) continue;
     seen.add(id);
 
     items.push({
       id,
       name,
-      muscleGroup:
-        typeof row.muscleGroup === 'string' && row.muscleGroup.trim()
-          ? row.muscleGroup.trim()
-          : 'Geral',
-      equipment:
-        typeof row.equipment === 'string' && row.equipment.trim()
-          ? row.equipment.trim()
-          : 'Livre / Acessório',
-      defaultSets: Math.max(
-        1,
-        sanitizeNonNegativeNumber(row.defaultSets, 3, true)
+      muscleGroup: sanitizeTextField(row.muscleGroup, 60, 'Geral'),
+      equipment: sanitizeTextField(row.equipment, 60, 'Livre / Acessório'),
+      defaultSets: Math.min(
+        MAX_SETS,
+        Math.max(1, sanitizeNonNegativeNumber(row.defaultSets, 3, true))
       ),
-      defaultReps: Math.max(
-        1,
-        sanitizeNonNegativeNumber(row.defaultReps, 10, true)
+      defaultReps: Math.min(
+        MAX_REPS,
+        Math.max(1, sanitizeNonNegativeNumber(row.defaultReps, 10, true))
       ),
       defaultWarmupPct: sanitizeNullablePct(row.defaultWarmupPct),
       defaultPrepPct: sanitizeNullablePct(row.defaultPrepPct),
@@ -1468,26 +1489,23 @@ export function validateAndSanitizeWeeklyPlan(raw: unknown): WeeklyPlan | null {
       '6': REST_CODE,
     } as ScheduleMap);
 
-  const name =
-    typeof obj.name === 'string' && obj.name.trim()
-      ? obj.name.trim()
-      : 'Treino Semanal';
-  const id =
-    typeof obj.id === 'string' && obj.id.trim()
-      ? slugifyText(obj.id.trim())
-      : slugifyText(name);
+  const name = sanitizeTextField(obj.name, MAX_TITLE_LENGTH, 'Treino Semanal');
+  const rawId = sanitizeTextField(obj.id, MAX_TITLE_LENGTH, '');
+  const id = rawId ? slugifyText(rawId) : slugifyText(name);
 
   return {
     id,
     name,
     description:
       typeof obj.description === 'string'
-        ? obj.description.trim()
+        ? sanitizeTextField(obj.description, MAX_SUBTITLE_LENGTH, '')
         : 'Plano semanal personalizado',
     schedule,
     workouts,
     createdAt:
-      typeof obj.createdAt === 'string' ? obj.createdAt : undefined,
+      typeof obj.createdAt === 'string'
+        ? sanitizeTextField(obj.createdAt, 40, '') || undefined
+        : undefined,
   };
 }
 
@@ -1651,9 +1669,12 @@ export function validateAndSanitizeBackup(raw: unknown): {
     }
   }
   for (const [exerciseId, val] of Object.entries(rawWeights)) {
-    sanitizedWeights[exerciseId] = sanitizeNonNegativeNumber(
-      val,
-      sanitizedWeights[exerciseId] ?? 0
+    if (isDangerousObjectKey(exerciseId)) continue;
+    const cleanId = sanitizeTextField(exerciseId, 160, '');
+    if (!cleanId || isDangerousObjectKey(cleanId)) continue;
+    sanitizedWeights[cleanId] = Math.min(
+      MAX_WEIGHT_KG,
+      sanitizeNonNegativeNumber(val, sanitizedWeights[cleanId] ?? 0)
     );
   }
 
@@ -1683,14 +1704,27 @@ export function validateAndSanitizeBackup(raw: unknown): {
           'Registro em "attendanceLogs" possui data, treino ou status inválido.',
       };
     }
+    const sanitizedNotes =
+      typeof row.notes === 'string'
+        ? sanitizeTextField(row.notes, MAX_NOTES_LENGTH, '') || null
+        : null;
     sanitizedAttendance.push({
-      id: typeof row.id === 'string' ? row.id : undefined,
+      id:
+        typeof row.id === 'string'
+          ? sanitizeTextField(row.id, 80, '') || undefined
+          : undefined,
       log_date: row.log_date,
       workout_code: normalizeWorkoutCode(row.workout_code),
       status: row.status,
-      notes: typeof row.notes === 'string' ? row.notes : null,
-      tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
-      created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+      notes: sanitizedNotes,
+      tonnage_kg: Math.min(
+        MAX_TONNAGE_KG,
+        sanitizeNonNegativeNumber(row.tonnage_kg, 0)
+      ),
+      created_at:
+        typeof row.created_at === 'string'
+          ? sanitizeTextField(row.created_at, 40, '') || undefined
+          : undefined,
     });
   }
 
@@ -1720,22 +1754,47 @@ export function validateAndSanitizeBackup(raw: unknown): {
           'Registro em "exerciseLogs" possui campos obrigatórios inválidos.',
       };
     }
-    const workWeight = sanitizeNonNegativeNumber(row.work_weight_kg, 0);
-    const reps = sanitizeNonNegativeNumber(row.reps_performed, 0, true);
-    const sets = sanitizeNonNegativeNumber(row.sets_performed, 0, true);
+    const cleanExId = sanitizeTextField(row.exercise_id, 160, '');
+    const cleanExName = sanitizeTextField(row.exercise_name, MAX_NAME_LENGTH, '');
+    const cleanMuscle = sanitizeTextField(row.muscle_group, 60, 'Geral');
+    if (!cleanExId || !cleanExName || isDangerousObjectKey(cleanExId)) {
+      continue;
+    }
+
+    const workWeight = Math.min(
+      MAX_WEIGHT_KG,
+      sanitizeNonNegativeNumber(row.work_weight_kg, 0)
+    );
+    const reps = Math.min(
+      MAX_REPS,
+      sanitizeNonNegativeNumber(row.reps_performed, 0, true)
+    );
+    const sets = Math.min(
+      MAX_SETS,
+      sanitizeNonNegativeNumber(row.sets_performed, 0, true)
+    );
 
     sanitizedExercises.push({
-      id: typeof row.id === 'string' ? row.id : undefined,
+      id:
+        typeof row.id === 'string'
+          ? sanitizeTextField(row.id, 80, '') || undefined
+          : undefined,
       log_date: row.log_date,
       workout_code: normalizeWorkoutCode(row.workout_code),
-      exercise_id: row.exercise_id,
-      exercise_name: row.exercise_name,
-      muscle_group: row.muscle_group,
+      exercise_id: cleanExId,
+      exercise_name: cleanExName,
+      muscle_group: cleanMuscle,
       work_weight_kg: workWeight,
       reps_performed: reps,
       sets_performed: sets,
-      tonnage_kg: Math.round(workWeight * reps * sets * 100) / 100,
-      created_at: typeof row.created_at === 'string' ? row.created_at : undefined,
+      tonnage_kg: Math.min(
+        MAX_TONNAGE_KG,
+        Math.round(workWeight * reps * sets * 100) / 100
+      ),
+      created_at:
+        typeof row.created_at === 'string'
+          ? sanitizeTextField(row.created_at, 40, '') || undefined
+          : undefined,
     });
   }
 

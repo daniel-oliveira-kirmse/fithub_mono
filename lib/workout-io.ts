@@ -6,6 +6,20 @@ import {
   slugifyText,
 } from './exercise-catalog';
 import {
+  MAX_IMPORT_EXERCISES,
+  MAX_IMPORT_TEXT_CHARS,
+  MAX_NAME_LENGTH,
+  MAX_REPS,
+  MAX_SETS,
+  MAX_SUBTITLE_LENGTH,
+  MAX_TITLE_LENGTH,
+  MAX_WEIGHT_KG,
+  escapeCsvCellSafe,
+  isDangerousObjectKey,
+  sanitizeTextField,
+  stripFormulaPrefix,
+} from './security';
+import {
   DAYS_OF_WEEK,
   type DayOfWeekKey,
   type ExerciseDefinition,
@@ -237,19 +251,25 @@ function createImportedExercise(
   catalog: ExerciseCatalogItem[],
   usedIds: Set<string>
 ): ExerciseDefinition {
-  const catalogItem = findCatalogExerciseByName(params.name, catalog);
-  const resolvedName = params.name.trim();
-  const resolvedMuscle =
-    params.muscleGroup && params.muscleGroup.trim() && params.muscleGroup.trim() !== '—'
-      ? params.muscleGroup.trim()
-      : catalogItem?.muscleGroup ?? 'Geral';
-  const sets = Math.max(
-    1,
-    params.sets ?? catalogItem?.defaultSets ?? 3
+  const safeRawName = stripFormulaPrefix(
+    sanitizeTextField(params.name, MAX_NAME_LENGTH, 'Exercício')
   );
-  const reps = Math.max(
-    1,
-    params.reps ?? catalogItem?.defaultReps ?? 10
+  const resolvedName = safeRawName || 'Exercício';
+  const catalogItem = findCatalogExerciseByName(resolvedName, catalog);
+  const rawMuscle = stripFormulaPrefix(
+    sanitizeTextField(params.muscleGroup, 60, '')
+  );
+  const resolvedMuscle =
+    rawMuscle && rawMuscle !== '—'
+      ? rawMuscle
+      : catalogItem?.muscleGroup ?? 'Geral';
+  const sets = Math.min(
+    MAX_SETS,
+    Math.max(1, params.sets ?? catalogItem?.defaultSets ?? 3)
+  );
+  const reps = Math.min(
+    MAX_REPS,
+    Math.max(1, params.reps ?? catalogItem?.defaultReps ?? 10)
   );
   const warmupPct =
     params.warmupPct !== undefined
@@ -259,7 +279,10 @@ function createImportedExercise(
     params.prepPct !== undefined
       ? params.prepPct
       : catalogItem?.defaultPrepPct ?? null;
-  const defaultKg = sanitizeNonNegativeNumber(params.weightKg ?? 20, 20);
+  const defaultKg = Math.min(
+    MAX_WEIGHT_KG,
+    sanitizeNonNegativeNumber(params.weightKg ?? 20, 20)
+  );
   const restSeconds = sanitizeRestSeconds(params.restSeconds, 90);
 
   return {
@@ -271,14 +294,26 @@ function createImportedExercise(
     warmupPct,
     warmupLabel:
       params.warmupLabel && params.warmupLabel !== '—'
-        ? params.warmupLabel.split('→')[0].trim()
+        ? sanitizeTextField(
+            stripFormulaPrefix(params.warmupLabel.split('→')[0]),
+            MAX_SUBTITLE_LENGTH,
+            buildWarmupLabel(warmupPct)
+          )
         : buildWarmupLabel(warmupPct),
     prepPct,
     prepLabel:
       params.prepLabel && params.prepLabel !== '—'
-        ? params.prepLabel.split('→')[0].trim()
+        ? sanitizeTextField(
+            stripFormulaPrefix(params.prepLabel.split('→')[0]),
+            MAX_SUBTITLE_LENGTH,
+            buildPrepLabel(prepPct)
+          )
         : buildPrepLabel(prepPct),
-    validLabel: params.validLabel || buildValidLabel(sets, reps),
+    validLabel: sanitizeTextField(
+      params.validLabel ? stripFormulaPrefix(params.validLabel) : '',
+      MAX_SUBTITLE_LENGTH,
+      buildValidLabel(sets, reps)
+    ),
     sets,
     reps,
     defaultKg,
@@ -409,6 +444,18 @@ export function parseWorkoutCsv(
   catalog: ExerciseCatalogItem[] = SYSTEM_EXERCISE_CATALOG
 ): WorkoutImportResult {
   const warnings: string[] = [];
+  if (rawText.length > MAX_IMPORT_TEXT_CHARS) {
+    return {
+      format: 'csv',
+      workouts: {},
+      scheduleOverrides: {},
+      weightsOverrides: {},
+      warnings,
+      totalWorkouts: 0,
+      totalExercises: 0,
+      error: `O arquivo/texto excede o limite máximo de segurança (${MAX_IMPORT_TEXT_CHARS.toLocaleString('pt-BR')} caracteres).`,
+    };
+  }
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   if (!trimmed) {
     return {
@@ -467,8 +514,15 @@ export function parseWorkoutCsv(
   const scheduleOverrides: Partial<ScheduleMap> = {};
   const weightsOverrides: Record<string, number> = {};
   const usedIdsByWorkout: Record<string, Set<string>> = {};
+  let importedCount = 0;
 
   for (let r = 1; r < matrix.length; r += 1) {
+    if (importedCount >= MAX_IMPORT_EXERCISES) {
+      warnings.push(
+        `Limite de segurança atingido: apenas os primeiros ${MAX_IMPORT_EXERCISES} exercícios foram importados.`
+      );
+      break;
+    }
     const row = matrix[r];
     const getCell = (key: CsvColumnKey): string => {
       const idx = colIndex[key];
@@ -500,6 +554,10 @@ export function parseWorkoutCsv(
         ? DAYS_OF_WEEK[Number(dayKey)].short
         : 'A';
 
+    if (isDangerousObjectKey(code)) {
+      continue;
+    }
+
     if (isRestKeyword(code)) {
       if (dayKey !== null) {
         scheduleOverrides[dayKey] = REST_CODE;
@@ -511,12 +569,20 @@ export function parseWorkoutCsv(
       scheduleOverrides[dayKey] = code;
     }
 
-    if (!workouts[code]) {
-      const subtitle = getCell('subtitle');
+    if (!Object.prototype.hasOwnProperty.call(workouts, code)) {
+      const subtitle = sanitizeTextField(
+        stripFormulaPrefix(getCell('subtitle')),
+        MAX_SUBTITLE_LENGTH,
+        'Treino Importado via CSV'
+      );
       workouts[code] = {
         code,
-        title: code.length <= 2 ? `TREINO ${code}` : code,
-        subtitle: subtitle || 'Treino Importado via CSV',
+        title: sanitizeTextField(
+          code.length <= 2 ? `TREINO ${code}` : code,
+          MAX_TITLE_LENGTH,
+          `TREINO ${code}`
+        ),
+        subtitle,
         exercises: [],
       };
       usedIdsByWorkout[code] = new Set<string>();
@@ -584,6 +650,7 @@ export function parseWorkoutCsv(
 
     workouts[code].exercises.push(exerciseDef);
     weightsOverrides[exerciseDef.id] = exerciseDef.defaultKg;
+    importedCount += 1;
   }
 
   const workoutCount = Object.keys(workouts).length;
@@ -806,6 +873,18 @@ export function parseWorkoutMarkdown(
   catalog: ExerciseCatalogItem[] = SYSTEM_EXERCISE_CATALOG
 ): WorkoutImportResult {
   const warnings: string[] = [];
+  if (rawText.length > MAX_IMPORT_TEXT_CHARS) {
+    return {
+      format: 'markdown',
+      workouts: {},
+      scheduleOverrides: {},
+      weightsOverrides: {},
+      warnings,
+      totalWorkouts: 0,
+      totalExercises: 0,
+      error: `O arquivo/texto excede o limite máximo de segurança (${MAX_IMPORT_TEXT_CHARS.toLocaleString('pt-BR')} caracteres).`,
+    };
+  }
   const trimmed = rawText.trim();
   if (!trimmed) {
     return {
@@ -830,9 +909,14 @@ export function parseWorkoutMarkdown(
   let inScheduleSection = false;
   let tableHeaderMap: Partial<Record<MdTableColKey, number>> | null = null;
   let detectedPlanName: string | undefined;
+  let importedCount = 0;
 
   const ensureWorkoutSection = (headingText: string) => {
     const parsed = parseWorkoutHeading(headingText);
+    if (isDangerousObjectKey(parsed.code)) {
+      currentCode = null;
+      return;
+    }
     if (parsed.dayKey !== null) {
       scheduleOverrides[parsed.dayKey] = parsed.code;
     }
@@ -841,11 +925,19 @@ export function parseWorkoutMarkdown(
       return;
     }
     currentCode = parsed.code;
-    if (!workouts[currentCode]) {
+    if (!Object.prototype.hasOwnProperty.call(workouts, currentCode)) {
       workouts[currentCode] = {
         code: currentCode,
-        title: parsed.title,
-        subtitle: parsed.subtitle,
+        title: sanitizeTextField(
+          stripFormulaPrefix(parsed.title),
+          MAX_TITLE_LENGTH,
+          `TREINO ${currentCode}`
+        ),
+        subtitle: sanitizeTextField(
+          stripFormulaPrefix(parsed.subtitle),
+          MAX_SUBTITLE_LENGTH,
+          'Treino Importado via Markdown'
+        ),
         exercises: [],
       };
       usedIdsByWorkout[currentCode] = new Set<string>();
@@ -1033,6 +1125,13 @@ export function parseWorkoutMarkdown(
       const weightKg = weightRaw ? parseWeightKg(weightRaw, 20) : 20;
       const restSeconds = restRaw ? parseRestSecondsValue(restRaw, 90) : 90;
 
+      if (importedCount >= MAX_IMPORT_EXERCISES) {
+        warnings.push(
+          `Limite de segurança atingido: apenas os primeiros ${MAX_IMPORT_EXERCISES} exercícios foram importados.`
+        );
+        break;
+      }
+
       const exerciseDef = createImportedExercise(
         currentCode,
         {
@@ -1054,6 +1153,7 @@ export function parseWorkoutMarkdown(
 
       workouts[currentCode].exercises.push(exerciseDef);
       weightsOverrides[exerciseDef.id] = exerciseDef.defaultKg;
+      importedCount += 1;
       continue;
     }
 
@@ -1061,6 +1161,13 @@ export function parseWorkoutMarkdown(
     if (/^([-*+]|\d+[.)])\s+/.test(line)) {
       const parsedItem = parseBulletExerciseLine(line);
       if (!parsedItem) continue;
+
+      if (importedCount >= MAX_IMPORT_EXERCISES) {
+        warnings.push(
+          `Limite de segurança atingido: apenas os primeiros ${MAX_IMPORT_EXERCISES} exercícios foram importados.`
+        );
+        break;
+      }
 
       const exerciseDef = createImportedExercise(
         currentCode,
@@ -1070,6 +1177,7 @@ export function parseWorkoutMarkdown(
       );
       workouts[currentCode].exercises.push(exerciseDef);
       weightsOverrides[exerciseDef.id] = exerciseDef.defaultKg;
+      importedCount += 1;
     }
   }
 
@@ -1232,7 +1340,7 @@ export function generateWorkoutCsv(
     'Treino,Subtitulo,Exercicio,Musculo,Aquecimento,Aquecimento_Kg,Preparatoria,Preparatoria_Kg,Series_Validas,Carga_100_Kg,Descanso_Seg',
   ];
 
-  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const esc = (v: string) => escapeCsvCellSafe(v);
 
   for (const code of codesToExport) {
     const w = workouts[code];

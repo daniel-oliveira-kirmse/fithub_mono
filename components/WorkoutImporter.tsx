@@ -14,6 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import { type ExerciseCatalogItem } from '@/lib/exercise-catalog';
+import {
+  MAX_IMPORT_FILE_BYTES,
+  MAX_IMPORT_TEXT_CHARS,
+  MAX_TITLE_LENGTH,
+} from '@/lib/security';
 import { DAYS_OF_WEEK, type DayOfWeekKey } from '@/lib/workout-data';
 import {
   SAMPLE_CSV_TEMPLATE,
@@ -56,6 +61,19 @@ export default function WorkoutImporter({
 
   const runParse = (text: string, fname?: string) => {
     setAppliedMessage(null);
+    if (text.length > MAX_IMPORT_TEXT_CHARS) {
+      setPreview({
+        format: fname?.toLowerCase().endsWith('.csv') ? 'csv' : 'markdown',
+        workouts: {},
+        scheduleOverrides: {},
+        weightsOverrides: {},
+        warnings: [],
+        totalWorkouts: 0,
+        totalExercises: 0,
+        error: `O texto excede o limite máximo de segurança de ${MAX_IMPORT_TEXT_CHARS.toLocaleString('pt-BR')} caracteres.`,
+      });
+      return;
+    }
     const parsed = parseWorkoutImport(text, fname, catalog);
     setNewPlanNameInput(parsed.planName || 'Treino Importado');
     setPreview(parsed);
@@ -65,6 +83,23 @@ export default function WorkoutImporter({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_IMPORT_FILE_BYTES) {
+        setAppliedMessage(null);
+        setFilename(file.name);
+        setPreview({
+          format: file.name.toLowerCase().endsWith('.csv')
+            ? 'csv'
+            : 'markdown',
+          workouts: {},
+          scheduleOverrides: {},
+          weightsOverrides: {},
+          warnings: [],
+          totalWorkouts: 0,
+          totalExercises: 0,
+          error: 'O arquivo excede o limite máximo de segurança de 2 MB.',
+        });
+        return;
+      }
       const content = await file.text();
       setRawText(content);
       setFilename(file.name);
@@ -159,6 +194,7 @@ export default function WorkoutImporter({
       <div className="space-y-2.5">
         <textarea
           rows={6}
+          maxLength={MAX_IMPORT_TEXT_CHARS}
           value={rawText}
           onChange={(e) => {
             setRawText(e.target.value);
@@ -278,6 +314,7 @@ export default function WorkoutImporter({
             <input
               id="import-plan-name"
               type="text"
+              maxLength={MAX_TITLE_LENGTH}
               value={newPlanNameInput}
               onChange={(e) => setNewPlanNameInput(e.target.value)}
               placeholder="Ex: Treino Push/Pull/Legs"

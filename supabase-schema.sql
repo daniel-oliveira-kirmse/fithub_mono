@@ -7,14 +7,20 @@ create extension if not exists pgcrypto;
 create table if not exists public.user_schedules (
   user_id uuid references auth.users on delete cascade primary key,
   schedule_map jsonb not null default '{"0":"REST","1":"A","2":"B","3":"C","4":"REST","5":"UPPER","6":"LOWER"}'::jsonb,
-  updated_at timestamptz default now()
+  updated_at timestamptz default now(),
+  constraint user_schedules_map_valid check (
+    jsonb_typeof(schedule_map) = 'object' and pg_column_size(schedule_map) <= 4096
+  )
 );
 
 -- 2. Treinos semanais personalizados por usuário (planos semanais, divisões, descansos e cargas)
 create table if not exists public.user_workouts (
   user_id uuid references auth.users on delete cascade primary key,
   workouts_map jsonb not null,
-  updated_at timestamptz default now()
+  updated_at timestamptz default now(),
+  constraint user_workouts_map_valid check (
+    jsonb_typeof(workouts_map) = 'object' and pg_column_size(workouts_map) <= 262144
+  )
 );
 
 -- 3. Logs de presença / falta / descanso
@@ -22,10 +28,10 @@ create table if not exists public.attendance_logs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid references auth.users on delete cascade not null,
   log_date date not null,
-  workout_code text not null,
+  workout_code text not null check (char_length(workout_code) between 1 and 32),
   status text not null check (status in ('completed', 'missed', 'rest')),
-  notes text,
-  tonnage_kg numeric default 0,
+  notes text check (notes is null or char_length(notes) <= 1000),
+  tonnage_kg numeric default 0 check (tonnage_kg >= 0 and tonnage_kg <= 20000000),
   created_at timestamptz default now(),
   unique(user_id, log_date)
 );
@@ -35,31 +41,99 @@ create table if not exists public.exercise_logs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid references auth.users on delete cascade not null,
   log_date date not null,
-  workout_code text not null,
-  exercise_id text not null,
-  exercise_name text not null,
-  muscle_group text not null,
-  work_weight_kg numeric not null check (work_weight_kg >= 0),
-  reps_performed integer not null default 8 check (reps_performed >= 0),
-  sets_performed integer not null default 2 check (sets_performed >= 0),
+  workout_code text not null check (char_length(workout_code) between 1 and 32),
+  exercise_id text not null check (char_length(exercise_id) between 1 and 160),
+  exercise_name text not null check (char_length(exercise_name) between 1 and 120),
+  muscle_group text not null check (char_length(muscle_group) between 1 and 60),
+  work_weight_kg numeric not null check (work_weight_kg >= 0 and work_weight_kg <= 2000),
+  reps_performed integer not null default 8 check (reps_performed >= 0 and reps_performed <= 1000),
+  sets_performed integer not null default 2 check (sets_performed >= 0 and sets_performed <= 100),
   tonnage_kg numeric generated always as (work_weight_kg * reps_performed * sets_performed) stored,
   created_at timestamptz default now()
 );
 
 -- 5. Base de exercícios (sistema + personalizados por usuário)
 create table if not exists public.exercise_catalog (
-  id text primary key,
-  name text not null,
-  muscle_group text not null,
-  equipment text not null default 'Máquina',
-  default_sets integer not null default 3 check (default_sets >= 1),
-  default_reps integer not null default 10 check (default_reps >= 1),
+  id text primary key check (char_length(id) between 1 and 160),
+  name text not null check (char_length(name) between 1 and 120),
+  muscle_group text not null check (char_length(muscle_group) between 1 and 60),
+  equipment text not null default 'Máquina' check (char_length(equipment) between 1 and 60),
+  default_sets integer not null default 3 check (default_sets >= 1 and default_sets <= 100),
+  default_reps integer not null default 10 check (default_reps >= 1 and default_reps <= 1000),
   default_warmup_pct numeric check (default_warmup_pct is null or (default_warmup_pct >= 0 and default_warmup_pct <= 1)),
   default_prep_pct numeric check (default_prep_pct is null or (default_prep_pct >= 0 and default_prep_pct <= 1)),
   is_system boolean not null default true,
   user_id uuid references auth.users on delete cascade,
-  created_at timestamptz default now()
+  created_at timestamptz default now(),
+  constraint exercise_catalog_ownership_valid check (
+    (is_system = true and user_id is null) or (is_system = false and user_id is not null)
+  )
 );
+
+-- Migração idempotente de constraints de segurança para bancos já existentes
+do $$
+begin
+  begin
+    alter table public.user_schedules
+      add constraint user_schedules_map_valid
+      check (jsonb_typeof(schedule_map) = 'object' and pg_column_size(schedule_map) <= 4096);
+  exception when duplicate_object then null;
+  end;
+
+  begin
+    alter table public.user_workouts
+      add constraint user_workouts_map_valid
+      check (jsonb_typeof(workouts_map) = 'object' and pg_column_size(workouts_map) <= 262144);
+  exception when duplicate_object then null;
+  end;
+
+  begin
+    alter table public.attendance_logs
+      add constraint attendance_logs_bounds_valid
+      check (
+        char_length(workout_code) between 1 and 32
+        and (notes is null or char_length(notes) <= 1000)
+        and tonnage_kg >= 0 and tonnage_kg <= 20000000
+      );
+  exception when duplicate_object then null;
+  end;
+
+  begin
+    alter table public.exercise_logs
+      add constraint exercise_logs_bounds_valid
+      check (
+        char_length(workout_code) between 1 and 32
+        and char_length(exercise_id) between 1 and 160
+        and char_length(exercise_name) between 1 and 120
+        and char_length(muscle_group) between 1 and 60
+        and work_weight_kg >= 0 and work_weight_kg <= 2000
+        and reps_performed >= 0 and reps_performed <= 1000
+        and sets_performed >= 0 and sets_performed <= 100
+      );
+  exception when duplicate_object then null;
+  end;
+
+  begin
+    alter table public.exercise_catalog
+      add constraint exercise_catalog_bounds_valid
+      check (
+        char_length(id) between 1 and 160
+        and char_length(name) between 1 and 120
+        and char_length(muscle_group) between 1 and 60
+        and char_length(equipment) between 1 and 60
+        and default_sets >= 1 and default_sets <= 100
+        and default_reps >= 1 and default_reps <= 1000
+      );
+  exception when duplicate_object then null;
+  end;
+
+  begin
+    alter table public.exercise_catalog
+      add constraint exercise_catalog_ownership_valid
+      check ((is_system = true and user_id is null) or (is_system = false and user_id is not null));
+  exception when duplicate_object then null;
+  end;
+end $$;
 
 create index if not exists idx_attendance_logs_user_date
   on public.attendance_logs (user_id, log_date desc);

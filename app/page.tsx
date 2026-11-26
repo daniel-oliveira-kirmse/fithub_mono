@@ -26,7 +26,6 @@ import {
   Cloud,
   CloudOff,
   Copy,
-  Database,
   Download,
   Dumbbell,
   FileSpreadsheet,
@@ -39,6 +38,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Sun,
@@ -48,6 +48,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import AuthGate from '@/components/AuthGate';
 import WorkoutBuilder from '@/components/WorkoutBuilder';
 import WorkoutImporter from '@/components/WorkoutImporter';
 import {
@@ -55,6 +56,15 @@ import {
   SYSTEM_EXERCISE_CATALOG,
   mergeCatalogs,
 } from '@/lib/exercise-catalog';
+import {
+  MAX_IMPORT_FILE_BYTES,
+  MAX_NOTES_LENGTH,
+  MAX_REPS,
+  MAX_WEIGHT_KG,
+  getScopedStorageKey,
+  isDangerousObjectKey,
+  sanitizeTextField,
+} from '@/lib/security';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   type AttendanceLog,
@@ -145,6 +155,243 @@ const LS_KEYS = {
   EXERCISE_LOGS: 'fithub_mono_exercise_logs_v1',
 };
 
+const PENDING_SYNC_KEY = 'fithub_mono_pending_sync_v1';
+
+const SCOPED_DATA_KEYS = [
+  LS_KEYS.SCHEDULE,
+  LS_KEYS.WORKOUTS,
+  LS_KEYS.WEEKLY_PLANS,
+  LS_KEYS.CUSTOM_CATALOG,
+  LS_KEYS.WEIGHTS,
+  LS_KEYS.REPS,
+  LS_KEYS.COMPLETED_EXERCISES,
+  LS_KEYS.ATTENDANCE,
+  LS_KEYS.EXERCISE_LOGS,
+] as const;
+
+interface PendingAttendanceItem {
+  log_date: string;
+  workout_code: string;
+  status: AttendanceLog['status'];
+  notes: string | null;
+  tonnage_kg: number;
+}
+
+interface PendingExerciseSnapshot {
+  log_date: string;
+  workout_code: string;
+  rows: {
+    log_date: string;
+    workout_code: string;
+    exercise_id: string;
+    exercise_name: string;
+    muscle_group: string;
+    work_weight_kg: number;
+    reps_performed: number;
+    sets_performed: number;
+  }[];
+}
+
+interface PendingSyncQueue {
+  plansEnvelope?: WeeklyPlansState;
+  attendanceUpserts: Record<string, PendingAttendanceItem>;
+  exerciseSnapshots: Record<string, PendingExerciseSnapshot>;
+  customExercises: Record<string, ExerciseCatalogItem>;
+}
+
+function createEmptyPendingQueue(): PendingSyncQueue {
+  return {
+    attendanceUpserts: {},
+    exerciseSnapshots: {},
+    customExercises: {},
+  };
+}
+
+function countPendingQueueItems(queue: PendingSyncQueue): number {
+  return (
+    (queue.plansEnvelope ? 1 : 0) +
+    Object.keys(queue.attendanceUpserts).length +
+    Object.keys(queue.exerciseSnapshots).length +
+    Object.keys(queue.customExercises).length
+  );
+}
+
+function readPendingQueue(userId: string): PendingSyncQueue {
+  const key = getScopedStorageKey(PENDING_SYNC_KEY, `cloud:${userId}`);
+  const parsed = safeJsonParse<Partial<PendingSyncQueue> | null>(
+    localStorage.getItem(key),
+    null
+  );
+  if (!parsed || typeof parsed !== 'object') {
+    return createEmptyPendingQueue();
+  }
+  return {
+    plansEnvelope: parsed.plansEnvelope,
+    attendanceUpserts:
+      parsed.attendanceUpserts && typeof parsed.attendanceUpserts === 'object'
+        ? parsed.attendanceUpserts
+        : {},
+    exerciseSnapshots:
+      parsed.exerciseSnapshots && typeof parsed.exerciseSnapshots === 'object'
+        ? parsed.exerciseSnapshots
+        : {},
+    customExercises:
+      parsed.customExercises && typeof parsed.customExercises === 'object'
+        ? parsed.customExercises
+        : {},
+  };
+}
+
+function writePendingQueue(userId: string, queue: PendingSyncQueue): number {
+  const key = getScopedStorageKey(PENDING_SYNC_KEY, `cloud:${userId}`);
+  const count = countPendingQueueItems(queue);
+  if (count === 0) {
+    localStorage.removeItem(key);
+  } else {
+    localStorage.setItem(key, JSON.stringify(queue));
+  }
+  return count;
+}
+
+function readScopedStorageItem(baseKey: string, scope: string): string | null {
+  const scopedVal = localStorage.getItem(getScopedStorageKey(baseKey, scope));
+  if (scopedVal !== null) return scopedVal;
+  // Retrocompatibilidade apenas para o Modo Offline (nunca vaza entre contas Cloud)
+  if (scope === 'offline') {
+    return localStorage.getItem(baseKey);
+  }
+  return null;
+}
+
+function clearCloudScopeStorage(userId: string) {
+  const scope = `cloud:${userId}`;
+  for (const key of SCOPED_DATA_KEYS) {
+    localStorage.removeItem(getScopedStorageKey(key, scope));
+    localStorage.removeItem(key);
+  }
+  localStorage.removeItem(getScopedStorageKey(PENDING_SYNC_KEY, scope));
+}
+
+function isSchemaMissingError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  const msg = (err.message ?? '').toLowerCase();
+  return msg.includes('does not exist') || msg.includes('schema cache');
+}
+
+function loadHydratedDataForScope(scope: string): {
+  plans: WeeklyPlan[];
+  activePlanId: string;
+  customCatalog: ExerciseCatalogItem[];
+  weights: Record<string, number>;
+  repsMap: Record<string, number>;
+  completedByDate: Record<string, Record<string, boolean>>;
+  attendanceLogs: AttendanceLog[];
+  exerciseLogs: ExerciseLog[];
+} {
+  const savedSchedule = safeJsonParse<ScheduleMap>(
+    readScopedStorageItem(LS_KEYS.SCHEDULE, scope),
+    DEFAULT_SCHEDULE
+  );
+
+  const rawWeeklyPlans = safeJsonParse<unknown>(
+    readScopedStorageItem(LS_KEYS.WEEKLY_PLANS, scope),
+    null
+  );
+  const parsedEnvelope = parseWeeklyPlansEnvelope(
+    rawWeeklyPlans,
+    savedSchedule
+  );
+
+  let loadedPlans: WeeklyPlan[];
+  let loadedActivePlanId: string;
+
+  if (parsedEnvelope) {
+    loadedPlans = parsedEnvelope.plans;
+    loadedActivePlanId = parsedEnvelope.activePlanId;
+  } else {
+    const rawWorkouts = safeJsonParse<unknown>(
+      readScopedStorageItem(LS_KEYS.WORKOUTS, scope),
+      null
+    );
+    const legacyWorkouts =
+      validateAndSanitizeWorkouts(rawWorkouts) ??
+      cloneWorkoutsMap(DEFAULT_WORKOUTS);
+    const migratedPlan: WeeklyPlan = {
+      ...createDefaultWeeklyPlan(),
+      schedule: { ...DEFAULT_SCHEDULE, ...savedSchedule },
+      workouts: legacyWorkouts,
+    };
+    loadedPlans = [migratedPlan];
+    loadedActivePlanId = migratedPlan.id;
+  }
+
+  const savedCustomCatalog = validateAndSanitizeCatalogItems(
+    safeJsonParse<unknown>(
+      readScopedStorageItem(LS_KEYS.CUSTOM_CATALOG, scope),
+      []
+    )
+  );
+
+  const savedWeights = safeJsonParse<Record<string, number>>(
+    readScopedStorageItem(LS_KEYS.WEIGHTS, scope),
+    {}
+  );
+  const savedReps = safeJsonParse<Record<string, number>>(
+    readScopedStorageItem(LS_KEYS.REPS, scope),
+    {}
+  );
+  const savedCompleted = safeJsonParse<Record<string, Record<string, boolean>>>(
+    readScopedStorageItem(LS_KEYS.COMPLETED_EXERCISES, scope),
+    {}
+  );
+  const savedAttendance = safeJsonParse<AttendanceLog[]>(
+    readScopedStorageItem(LS_KEYS.ATTENDANCE, scope),
+    []
+  );
+  const savedExerciseLogs = safeJsonParse<ExerciseLog[]>(
+    readScopedStorageItem(LS_KEYS.EXERCISE_LOGS, scope),
+    []
+  );
+
+  const sanitizedWeights: Record<string, number> = {};
+  for (const plan of loadedPlans) {
+    Object.assign(
+      sanitizedWeights,
+      getDefaultWeightsFromWorkouts(plan.workouts)
+    );
+  }
+  for (const [k, v] of Object.entries(savedWeights)) {
+    if (isDangerousObjectKey(k)) continue;
+    sanitizedWeights[k] = Math.min(
+      MAX_WEIGHT_KG,
+      sanitizeNonNegativeNumber(v, sanitizedWeights[k] ?? 0)
+    );
+  }
+
+  const sanitizedReps: Record<string, number> = {};
+  for (const [k, v] of Object.entries(savedReps)) {
+    if (isDangerousObjectKey(k)) continue;
+    sanitizedReps[k] = Math.min(
+      MAX_REPS,
+      sanitizeNonNegativeNumber(v, 0, true)
+    );
+  }
+
+  return {
+    plans: loadedPlans,
+    activePlanId: loadedActivePlanId,
+    customCatalog: savedCustomCatalog,
+    weights: sanitizedWeights,
+    repsMap: sanitizedReps,
+    completedByDate: savedCompleted,
+    attendanceLogs: Array.isArray(savedAttendance) ? savedAttendance : [],
+    exerciseLogs: Array.isArray(savedExerciseLogs) ? savedExerciseLogs : [],
+  };
+}
+
 function toIsoDateLocal(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -231,13 +478,20 @@ export default function FitHubMonoPage() {
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [accessMode, setAccessMode] = useState<AppAccessMode>('pending');
   const [user, setUser] = useState<User | null>(null);
-  const [authSignupMode, setAuthSignupMode] = useState(false);
-  const [emailInput, setEmailInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
-  const [authLoading, setAuthLoading] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authSuccess, setAuthSuccess] = useState<string | null>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [syncingCloud, setSyncingCloud] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+
+  // Refs de controle de debounce, concorrência e isolamento
+  const planSyncTimerRef = useRef<number | null>(null);
+  const pendingPlanPayloadRef = useRef<{
+    userId: string;
+    plans: WeeklyPlan[];
+    activeId: string;
+  } | null>(null);
+  const planSyncSeqRef = useRef(0);
+  const flushingQueueRef = useRef(false);
+  const hydratedCloudUserRef = useRef<string | null>(null);
 
   // Estado principal do app
   const [activeTab, setActiveTab] = useState<ActiveTab>('daily');
@@ -303,6 +557,13 @@ export default function FitHubMonoPage() {
   const [timerRunning, setTimerRunning] = useState(false);
   const [timerInitial, setTimerInitial] = useState(90);
 
+  // Escopo isolado de localStorage (null na tela de login para não misturar dados)
+  const activeStorageScope = useMemo(() => {
+    if (accessMode === 'local') return 'offline';
+    if (accessMode === 'cloud' && user?.id) return `cloud:${user.id}`;
+    return null;
+  }, [accessMode, user]);
+
   // Catálogo completo (Sistema + Personalizados) e exercícios das fichas atuais
   const fullCatalog = useMemo(
     () =>
@@ -325,22 +586,54 @@ export default function FitHubMonoPage() {
     [workouts]
   );
 
-  const syncWeeklyPlansToCloud = useCallback(
-    async (nextPlans: WeeklyPlan[], nextActiveId: string) => {
-      if (!user || accessMode !== 'cloud' || !supabase) return;
-      setSyncingCloud(true);
+  const applyScopeToReactState = useCallback((scope: string) => {
+    const data = loadHydratedDataForScope(scope);
+    setWeeklyPlans(data.plans);
+    setActivePlanId(data.activePlanId);
+    setCustomCatalog(data.customCatalog);
+    setWeights(data.weights);
+    setRepsMap(data.repsMap);
+    setCompletedByDate(data.completedByDate);
+    setAttendanceLogs(data.attendanceLogs);
+    setExerciseLogs(data.exerciseLogs);
+    setSessionNotesByDate({});
+  }, []);
+
+  const resetInMemoryState = useCallback(() => {
+    setWeeklyPlans([createDefaultWeeklyPlan()]);
+    setActivePlanId(DEFAULT_WEEKLY_PLAN_ID);
+    setCustomCatalog([]);
+    setWeights(getDefaultWeightsFromWorkouts(DEFAULT_WORKOUTS));
+    setRepsMap({});
+    setCompletedByDate({});
+    setAttendanceLogs([]);
+    setExerciseLogs([]);
+    setSessionNotesByDate({});
+    setActiveTab('daily');
+  }, []);
+
+  const enqueuePendingSync = useCallback(
+    (userId: string, updater: (queue: PendingSyncQueue) => void) => {
+      const queue = readPendingQueue(userId);
+      updater(queue);
+      const count = writePendingQueue(userId, queue);
+      setPendingSyncCount(count);
+    },
+    []
+  );
+
+  const pushPlansEnvelopeNow = useCallback(
+    async (userId: string, envelope: WeeklyPlansState): Promise<boolean> => {
+      if (!supabase) return false;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
       try {
-        const envelope: WeeklyPlansState = {
-          version: 3,
-          activePlanId: nextActiveId,
-          plans: nextPlans,
-        };
         const targetPlan =
-          nextPlans.find((p) => p.id === nextActiveId) ?? nextPlans[0];
-        await Promise.all([
+          envelope.plans.find((p) => p.id === envelope.activePlanId) ??
+          envelope.plans[0];
+        const [woRes, scRes] = await Promise.all([
           supabase.from('user_workouts').upsert(
             {
-              user_id: user.id,
+              user_id: userId,
               workouts_map: envelope,
               updated_at: new Date().toISOString(),
             },
@@ -349,28 +642,208 @@ export default function FitHubMonoPage() {
           targetPlan
             ? supabase.from('user_schedules').upsert(
                 {
-                  user_id: user.id,
+                  user_id: userId,
                   schedule_map: targetPlan.schedule,
                   updated_at: new Date().toISOString(),
                 },
                 { onConflict: 'user_id' }
               )
-            : Promise.resolve(),
+            : Promise.resolve({ error: null }),
         ]);
+
+        if (woRes.error && !isSchemaMissingError(woRes.error)) {
+          return false;
+        }
+        if (scRes.error && !isSchemaMissingError(scRes.error)) {
+          return false;
+        }
+        return true;
       } catch {
-        // Fallback silencioso se a tabela user_workouts ainda não existir no Supabase
+        return false;
+      }
+    },
+    []
+  );
+
+  const flushPendingQueue = useCallback(
+    async (userId: string) => {
+      const initialQueue = readPendingQueue(userId);
+      const initialCount = countPendingQueueItems(initialQueue);
+      setPendingSyncCount(initialCount);
+
+      if (
+        initialCount === 0 ||
+        !supabase ||
+        flushingQueueRef.current ||
+        (typeof navigator !== 'undefined' && !navigator.onLine)
+      ) {
+        return;
+      }
+
+      flushingQueueRef.current = true;
+      setSyncingCloud(true);
+      try {
+        const queue = readPendingQueue(userId);
+
+        if (queue.plansEnvelope) {
+          const ok = await pushPlansEnvelopeNow(userId, queue.plansEnvelope);
+          if (ok) {
+            delete queue.plansEnvelope;
+          }
+        }
+
+        for (const [id, item] of Object.entries(queue.customExercises)) {
+          try {
+            const { error } = await supabase.from('exercise_catalog').upsert(
+              {
+                id: item.id,
+                name: item.name,
+                muscle_group: item.muscleGroup,
+                equipment: item.equipment,
+                default_sets: item.defaultSets,
+                default_reps: item.defaultReps,
+                default_warmup_pct: item.defaultWarmupPct,
+                default_prep_pct: item.defaultPrepPct,
+                is_system: false,
+                user_id: userId,
+              },
+              { onConflict: 'id' }
+            );
+            if (!error || isSchemaMissingError(error)) {
+              delete queue.customExercises[id];
+            }
+          } catch {
+            // Mantém na fila para nova tentativa quando a rede estabilizar
+          }
+        }
+
+        for (const [dateKey, att] of Object.entries(queue.attendanceUpserts)) {
+          try {
+            const { error } = await supabase.from('attendance_logs').upsert(
+              {
+                user_id: userId,
+                log_date: att.log_date,
+                workout_code: att.workout_code,
+                status: att.status,
+                notes: att.notes,
+                tonnage_kg: att.tonnage_kg,
+              },
+              { onConflict: 'user_id,log_date' }
+            );
+            if (!error || isSchemaMissingError(error)) {
+              delete queue.attendanceUpserts[dateKey];
+            }
+          } catch {
+            // Mantém na fila
+          }
+        }
+
+        for (const [snapKey, snap] of Object.entries(queue.exerciseSnapshots)) {
+          try {
+            const delRes = await supabase
+              .from('exercise_logs')
+              .delete()
+              .eq('user_id', userId)
+              .eq('log_date', snap.log_date)
+              .eq('workout_code', snap.workout_code);
+
+            if (delRes.error && !isSchemaMissingError(delRes.error)) {
+              continue;
+            }
+
+            if (snap.rows.length > 0) {
+              const insRes = await supabase.from('exercise_logs').insert(
+                snap.rows.map((row) => ({
+                  user_id: userId,
+                  log_date: row.log_date,
+                  workout_code: row.workout_code,
+                  exercise_id: row.exercise_id,
+                  exercise_name: row.exercise_name,
+                  muscle_group: row.muscle_group,
+                  work_weight_kg: row.work_weight_kg,
+                  reps_performed: row.reps_performed,
+                  sets_performed: row.sets_performed,
+                }))
+              );
+              if (insRes.error && !isSchemaMissingError(insRes.error)) {
+                continue;
+              }
+            }
+
+            delete queue.exerciseSnapshots[snapKey];
+          } catch {
+            // Mantém na fila
+          }
+        }
+
+        const remaining = writePendingQueue(userId, queue);
+        setPendingSyncCount(remaining);
       } finally {
+        flushingQueueRef.current = false;
         setSyncingCloud(false);
       }
     },
-    [user, accessMode]
+    [pushPlansEnvelopeNow]
+  );
+
+  // Debounce de 700ms + controle de sequência monotônica + fila offline
+  const syncWeeklyPlansToCloud = useCallback(
+    (nextPlans: WeeklyPlan[], nextActiveId: string) => {
+      if (!user || accessMode !== 'cloud' || !supabase) return;
+      const userId = user.id;
+      pendingPlanPayloadRef.current = {
+        userId,
+        plans: nextPlans,
+        activeId: nextActiveId,
+      };
+
+      if (planSyncTimerRef.current !== null) {
+        window.clearTimeout(planSyncTimerRef.current);
+      }
+
+      planSyncTimerRef.current = window.setTimeout(async () => {
+        planSyncTimerRef.current = null;
+        const payload = pendingPlanPayloadRef.current;
+        if (!payload || payload.userId !== userId) return;
+        pendingPlanPayloadRef.current = null;
+
+        const seq = ++planSyncSeqRef.current;
+        const envelope: WeeklyPlansState = {
+          version: 3,
+          activePlanId: payload.activeId,
+          plans: payload.plans,
+        };
+
+        setSyncingCloud(true);
+        try {
+          const ok = await pushPlansEnvelopeNow(userId, envelope);
+          if (!ok) {
+            enqueuePendingSync(userId, (q) => {
+              q.plansEnvelope = envelope;
+            });
+          }
+        } finally {
+          if (seq === planSyncSeqRef.current) {
+            setSyncingCloud(false);
+          }
+        }
+      }, 700);
+    },
+    [user, accessMode, pushPlansEnvelopeNow, enqueuePendingSync]
   );
 
   const syncCustomExerciseToCloud = useCallback(
     async (item: ExerciseCatalogItem) => {
       if (!user || accessMode !== 'cloud' || !supabase) return;
+      const userId = user.id;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        enqueuePendingSync(userId, (q) => {
+          q.customExercises[item.id] = item;
+        });
+        return;
+      }
       try {
-        await supabase.from('exercise_catalog').upsert(
+        const { error } = await supabase.from('exercise_catalog').upsert(
           {
             id: item.id,
             name: item.name,
@@ -381,164 +854,221 @@ export default function FitHubMonoPage() {
             default_warmup_pct: item.defaultWarmupPct,
             default_prep_pct: item.defaultPrepPct,
             is_system: false,
-            user_id: user.id,
+            user_id: userId,
           },
           { onConflict: 'id' }
         );
+        if (error && !isSchemaMissingError(error)) {
+          enqueuePendingSync(userId, (q) => {
+            q.customExercises[item.id] = item;
+          });
+        }
       } catch {
-        // Fallback silencioso caso o schema ainda não tenha sido migrado
-      }
-    },
-    [user, accessMode]
-  );
-
-  // Sincronização Cloud ao autenticar
-  const loadFromCloud = useCallback(async (userId: string) => {
-    if (!supabase) return;
-    setSyncingCloud(true);
-    try {
-      const [schedRes, workoutsRes, catalogRes, attRes, exRes] =
-        await Promise.all([
-          supabase
-            .from('user_schedules')
-            .select('schedule_map')
-            .eq('user_id', userId)
-            .maybeSingle(),
-          supabase
-            .from('user_workouts')
-            .select('workouts_map')
-            .eq('user_id', userId)
-            .maybeSingle(),
-          supabase
-            .from('exercise_catalog')
-            .select('*')
-            .order('name', { ascending: true }),
-          supabase
-            .from('attendance_logs')
-            .select('*')
-            .eq('user_id', userId)
-            .order('log_date', { ascending: false }),
-          supabase
-            .from('exercise_logs')
-            .select('*')
-            .eq('user_id', userId)
-            .order('log_date', { ascending: true }),
-        ]);
-
-      let parsedCloudPlans = false;
-      const cloudScheduleFallback = schedRes.data?.schedule_map as
-        | ScheduleMap
-        | undefined;
-      if (!workoutsRes.error && workoutsRes.data?.workouts_map) {
-        const envelope = parseWeeklyPlansEnvelope(
-          workoutsRes.data.workouts_map,
-          cloudScheduleFallback
-        );
-        if (envelope) {
-          parsedCloudPlans = true;
-          setWeeklyPlans(envelope.plans);
-          setActivePlanId(envelope.activePlanId);
-          const allDefaults: Record<string, number> = {};
-          for (const plan of envelope.plans) {
-            Object.assign(
-              allDefaults,
-              getDefaultWeightsFromWorkouts(plan.workouts)
-            );
-          }
-          setWeights((prev) => ({ ...allDefaults, ...prev }));
-        }
-      }
-
-      if (!parsedCloudPlans && cloudScheduleFallback) {
-        setWeeklyPlans((prev) =>
-          prev.map((p, idx) =>
-            idx === 0
-              ? { ...p, schedule: { ...p.schedule, ...cloudScheduleFallback } }
-              : p
-          )
-        );
-      }
-
-      if (
-        !catalogRes.error &&
-        Array.isArray(catalogRes.data) &&
-        catalogRes.data.length > 0
-      ) {
-        const mappedCatalog: ExerciseCatalogItem[] = catalogRes.data.map(
-          (row) => ({
-            id: String(row.id),
-            name: String(row.name),
-            muscleGroup: String(row.muscle_group),
-            equipment: String(row.equipment ?? 'Máquina'),
-            defaultSets: sanitizeNonNegativeNumber(row.default_sets, 3, true),
-            defaultReps: sanitizeNonNegativeNumber(row.default_reps, 10, true),
-            defaultWarmupPct:
-              row.default_warmup_pct !== null &&
-              row.default_warmup_pct !== undefined
-                ? sanitizeNonNegativeNumber(row.default_warmup_pct, 0)
-                : null,
-            defaultPrepPct:
-              row.default_prep_pct !== null &&
-              row.default_prep_pct !== undefined
-                ? sanitizeNonNegativeNumber(row.default_prep_pct, 0)
-                : null,
-            isSystem: Boolean(row.is_system),
-          })
-        );
-        const sysRows = mappedCatalog.filter((c) => c.isSystem);
-        const userRows = mappedCatalog.filter((c) => !c.isSystem);
-        if (sysRows.length > 0) setCloudSystemCatalog(sysRows);
-        if (userRows.length > 0) {
-          setCustomCatalog((prev) => mergeCatalogs(prev, userRows));
-        }
-      }
-
-      if (Array.isArray(attRes.data) && attRes.data.length > 0) {
-        const mappedAtt: AttendanceLog[] = attRes.data.map((row) => ({
-          id: row.id,
-          log_date: String(row.log_date),
-          workout_code: String(row.workout_code),
-          status: row.status as AttendanceLog['status'],
-          notes: row.notes ?? null,
-          tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
-          created_at: row.created_at,
-        }));
-        setAttendanceLogs(mappedAtt);
-      }
-
-      if (Array.isArray(exRes.data) && exRes.data.length > 0) {
-        const mappedEx: ExerciseLog[] = exRes.data.map((row) => ({
-          id: row.id,
-          log_date: String(row.log_date),
-          workout_code: String(row.workout_code),
-          exercise_id: String(row.exercise_id),
-          exercise_name: String(row.exercise_name),
-          muscle_group: String(row.muscle_group),
-          work_weight_kg: sanitizeNonNegativeNumber(row.work_weight_kg, 0),
-          reps_performed: sanitizeNonNegativeNumber(row.reps_performed, 0, true),
-          sets_performed: sanitizeNonNegativeNumber(row.sets_performed, 0, true),
-          tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
-          created_at: row.created_at,
-        }));
-        setExerciseLogs(mappedEx);
-
-        // Atualiza cargas atuais com os registros mais recentes da nuvem
-        setWeights((prev) => {
-          const next = { ...prev };
-          for (const entry of mappedEx) {
-            next[entry.exercise_id] = entry.work_weight_kg;
-          }
-          return next;
+        enqueuePendingSync(userId, (q) => {
+          q.customExercises[item.id] = item;
         });
       }
-    } finally {
-      setSyncingCloud(false);
-    }
-  }, []);
+    },
+    [user, accessMode, enqueuePendingSync]
+  );
 
-  // Carrega dados locais na montagem (via microtask para respeitar react-hooks/set-state-in-effect)
+  // Sincronização Cloud ao autenticar (envia fila offline pendente antes de baixar)
+  const loadFromCloud = useCallback(
+    async (userId: string) => {
+      if (!supabase) return;
+      await flushPendingQueue(userId);
+      const remainingQueue = readPendingQueue(userId);
+      setPendingSyncCount(countPendingQueueItems(remainingQueue));
+
+      setSyncingCloud(true);
+      try {
+        const [schedRes, workoutsRes, catalogRes, attRes, exRes] =
+          await Promise.all([
+            supabase
+              .from('user_schedules')
+              .select('schedule_map')
+              .eq('user_id', userId)
+              .maybeSingle(),
+            supabase
+              .from('user_workouts')
+              .select('workouts_map')
+              .eq('user_id', userId)
+              .maybeSingle(),
+            supabase
+              .from('exercise_catalog')
+              .select('*')
+              .order('name', { ascending: true }),
+            supabase
+              .from('attendance_logs')
+              .select('*')
+              .eq('user_id', userId)
+              .order('log_date', { ascending: false }),
+            supabase
+              .from('exercise_logs')
+              .select('*')
+              .eq('user_id', userId)
+              .order('log_date', { ascending: true }),
+          ]);
+
+        if (!remainingQueue.plansEnvelope) {
+          let parsedCloudPlans = false;
+          const cloudScheduleFallback = schedRes.data?.schedule_map as
+            | ScheduleMap
+            | undefined;
+          if (!workoutsRes.error && workoutsRes.data?.workouts_map) {
+            const envelope = parseWeeklyPlansEnvelope(
+              workoutsRes.data.workouts_map,
+              cloudScheduleFallback
+            );
+            if (envelope) {
+              parsedCloudPlans = true;
+              setWeeklyPlans(envelope.plans);
+              setActivePlanId(envelope.activePlanId);
+              const allDefaults: Record<string, number> = {};
+              for (const plan of envelope.plans) {
+                Object.assign(
+                  allDefaults,
+                  getDefaultWeightsFromWorkouts(plan.workouts)
+                );
+              }
+              setWeights((prev) => ({ ...allDefaults, ...prev }));
+            }
+          }
+
+          if (!parsedCloudPlans && cloudScheduleFallback) {
+            setWeeklyPlans((prev) =>
+              prev.map((p, idx) =>
+                idx === 0
+                  ? {
+                      ...p,
+                      schedule: { ...p.schedule, ...cloudScheduleFallback },
+                    }
+                  : p
+              )
+            );
+          }
+        }
+
+        if (
+          !catalogRes.error &&
+          Array.isArray(catalogRes.data) &&
+          catalogRes.data.length > 0
+        ) {
+          const mappedCatalog: ExerciseCatalogItem[] = catalogRes.data.map(
+            (row) => ({
+              id: String(row.id),
+              name: String(row.name),
+              muscleGroup: String(row.muscle_group),
+              equipment: String(row.equipment ?? 'Máquina'),
+              defaultSets: sanitizeNonNegativeNumber(row.default_sets, 3, true),
+              defaultReps: sanitizeNonNegativeNumber(
+                row.default_reps,
+                10,
+                true
+              ),
+              defaultWarmupPct:
+                row.default_warmup_pct !== null &&
+                row.default_warmup_pct !== undefined
+                  ? sanitizeNonNegativeNumber(row.default_warmup_pct, 0)
+                  : null,
+              defaultPrepPct:
+                row.default_prep_pct !== null &&
+                row.default_prep_pct !== undefined
+                  ? sanitizeNonNegativeNumber(row.default_prep_pct, 0)
+                  : null,
+              isSystem: Boolean(row.is_system),
+            })
+          );
+          const sysRows = mappedCatalog.filter((c) => c.isSystem);
+          const userRows = mappedCatalog.filter((c) => !c.isSystem);
+          if (sysRows.length > 0) setCloudSystemCatalog(sysRows);
+          setCustomCatalog((prev) => mergeCatalogs(prev, userRows));
+        }
+
+        if (!attRes.error && Array.isArray(attRes.data)) {
+          const mappedAtt: AttendanceLog[] = attRes.data.map((row) => ({
+            id: row.id,
+            log_date: String(row.log_date),
+            workout_code: String(row.workout_code),
+            status: row.status as AttendanceLog['status'],
+            notes: row.notes ?? null,
+            tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
+            created_at: row.created_at,
+          }));
+          const pendingAttValues = Object.values(
+            remainingQueue.attendanceUpserts
+          );
+          const mergedAtt =
+            pendingAttValues.length > 0
+              ? [
+                  ...mappedAtt.filter(
+                    (a) => !remainingQueue.attendanceUpserts[a.log_date]
+                  ),
+                  ...pendingAttValues,
+                ].sort((a, b) => b.log_date.localeCompare(a.log_date))
+              : mappedAtt;
+          setAttendanceLogs(mergedAtt);
+        }
+
+        if (!exRes.error && Array.isArray(exRes.data)) {
+          const mappedEx: ExerciseLog[] = exRes.data.map((row) => ({
+            id: row.id,
+            log_date: String(row.log_date),
+            workout_code: String(row.workout_code),
+            exercise_id: String(row.exercise_id),
+            exercise_name: String(row.exercise_name),
+            muscle_group: String(row.muscle_group),
+            work_weight_kg: Math.min(
+              MAX_WEIGHT_KG,
+              sanitizeNonNegativeNumber(row.work_weight_kg, 0)
+            ),
+            reps_performed: Math.min(
+              MAX_REPS,
+              sanitizeNonNegativeNumber(row.reps_performed, 0, true)
+            ),
+            sets_performed: sanitizeNonNegativeNumber(
+              row.sets_performed,
+              0,
+              true
+            ),
+            tonnage_kg: sanitizeNonNegativeNumber(row.tonnage_kg, 0),
+            created_at: row.created_at,
+          }));
+          setExerciseLogs(mappedEx);
+
+          if (mappedEx.length > 0) {
+            setWeights((prev) => {
+              const next = { ...prev };
+              for (const entry of mappedEx) {
+                if (!isDangerousObjectKey(entry.exercise_id)) {
+                  next[entry.exercise_id] = entry.work_weight_kg;
+                }
+              }
+              return next;
+            });
+          }
+        }
+      } finally {
+        setSyncingCloud(false);
+      }
+    },
+    [flushPendingQueue]
+  );
+
+  // Carrega dados locais isolados por namespace na montagem (via microtask)
   useEffect(() => {
     let active = true;
+
+    const activateCloudUser = (sessionUser: User) => {
+      if (hydratedCloudUserRef.current !== sessionUser.id) {
+        hydratedCloudUserRef.current = sessionUser.id;
+        applyScopeToReactState(`cloud:${sessionUser.id}`);
+      }
+      setUser(sessionUser);
+      localStorage.setItem(LS_KEYS.ACCESS_MODE, 'cloud');
+      setAccessMode('cloud');
+      void loadFromCloud(sessionUser.id);
+    };
 
     const hydrateLocal = () => {
       if (!active) return;
@@ -553,100 +1083,19 @@ export default function FitHubMonoPage() {
 
       const savedMode = localStorage.getItem(LS_KEYS.ACCESS_MODE);
 
-      const savedSchedule = safeJsonParse<ScheduleMap>(
-        localStorage.getItem(LS_KEYS.SCHEDULE),
-        DEFAULT_SCHEDULE
-      );
-
-      const rawWeeklyPlans = safeJsonParse<unknown>(
-        localStorage.getItem(LS_KEYS.WEEKLY_PLANS),
-        null
-      );
-      const parsedEnvelope = parseWeeklyPlansEnvelope(
-        rawWeeklyPlans,
-        savedSchedule
-      );
-
-      let loadedPlans: WeeklyPlan[];
-      let loadedActivePlanId: string;
-
-      if (parsedEnvelope) {
-        loadedPlans = parsedEnvelope.plans;
-        loadedActivePlanId = parsedEnvelope.activePlanId;
-      } else {
-        const rawWorkouts = safeJsonParse<unknown>(
-          localStorage.getItem(LS_KEYS.WORKOUTS),
-          null
-        );
-        const legacyWorkouts =
-          validateAndSanitizeWorkouts(rawWorkouts) ??
-          cloneWorkoutsMap(DEFAULT_WORKOUTS);
-        const migratedPlan: WeeklyPlan = {
-          ...createDefaultWeeklyPlan(),
-          schedule: { ...DEFAULT_SCHEDULE, ...savedSchedule },
-          workouts: legacyWorkouts,
-        };
-        loadedPlans = [migratedPlan];
-        loadedActivePlanId = migratedPlan.id;
-      }
-
-      const savedCustomCatalog = validateAndSanitizeCatalogItems(
-        safeJsonParse<unknown>(
-          localStorage.getItem(LS_KEYS.CUSTOM_CATALOG),
-          []
-        )
-      );
-
-      const savedWeights = safeJsonParse<Record<string, number>>(
-        localStorage.getItem(LS_KEYS.WEIGHTS),
-        {}
-      );
-      const savedReps = safeJsonParse<Record<string, number>>(
-        localStorage.getItem(LS_KEYS.REPS),
-        {}
-      );
-      const savedCompleted = safeJsonParse<
-        Record<string, Record<string, boolean>>
-      >(localStorage.getItem(LS_KEYS.COMPLETED_EXERCISES), {});
-      const savedAttendance = safeJsonParse<AttendanceLog[]>(
-        localStorage.getItem(LS_KEYS.ATTENDANCE),
-        []
-      );
-      const savedExerciseLogs = safeJsonParse<ExerciseLog[]>(
-        localStorage.getItem(LS_KEYS.EXERCISE_LOGS),
-        []
-      );
-
-      const sanitizedWeights: Record<string, number> = {};
-      for (const plan of loadedPlans) {
-        Object.assign(
-          sanitizedWeights,
-          getDefaultWeightsFromWorkouts(plan.workouts)
-        );
-      }
-      for (const [k, v] of Object.entries(savedWeights)) {
-        sanitizedWeights[k] = sanitizeNonNegativeNumber(
-          v,
-          sanitizedWeights[k] ?? 0
-        );
-      }
-
-      setWeeklyPlans(loadedPlans);
-      setActivePlanId(loadedActivePlanId);
-      setCustomCatalog(savedCustomCatalog);
-      setWeights(sanitizedWeights);
-      setRepsMap(savedReps);
-      setCompletedByDate(savedCompleted);
-      setAttendanceLogs(savedAttendance);
-      setExerciseLogs(savedExerciseLogs);
-
       if (!isSupabaseConfigured) {
-        setAccessMode(savedMode === 'local' ? 'local' : 'pending');
+        if (savedMode === 'local') {
+          applyScopeToReactState('offline');
+          setAccessMode('local');
+        } else {
+          setAccessMode('pending');
+        }
         setHydrated(true);
         return;
       }
 
       if (savedMode === 'local') {
+        applyScopeToReactState('offline');
         setAccessMode('local');
       }
 
@@ -655,9 +1104,7 @@ export default function FitHubMonoPage() {
         .then(({ data }) => {
           if (!active) return;
           if (data.session?.user) {
-            setUser(data.session.user);
-            setAccessMode('cloud');
-            void loadFromCloud(data.session.user.id);
+            activateCloudUser(data.session.user);
           }
         })
         .finally(() => {
@@ -669,13 +1116,18 @@ export default function FitHubMonoPage() {
 
     const authSubscription =
       isSupabaseConfigured && supabase
-        ? supabase.auth.onAuthStateChange((_event, session) => {
+        ? supabase.auth.onAuthStateChange((event, session) => {
             if (!active) return;
+            if (event === 'PASSWORD_RECOVERY') {
+              setIsPasswordRecovery(true);
+              setUser(session?.user ?? null);
+              setAccessMode('pending');
+              return;
+            }
             if (session?.user) {
-              setUser(session.user);
-              setAccessMode('cloud');
-              void loadFromCloud(session.user.id);
+              activateCloudUser(session.user);
             } else {
+              hydratedCloudUserRef.current = null;
               setUser(null);
             }
           }).data.subscription
@@ -686,7 +1138,27 @@ export default function FitHubMonoPage() {
       window.clearTimeout(timerId);
       authSubscription?.unsubscribe();
     };
-  }, [loadFromCloud]);
+  }, [applyScopeToReactState, loadFromCloud]);
+
+  // Reenvio automático da fila offline assim que a conexão de rede retornar
+  useEffect(() => {
+    if (accessMode !== 'cloud' || !user?.id) return;
+    const userId = user.id;
+    const onOnline = () => {
+      void flushPendingQueue(userId);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [accessMode, user, flushPendingQueue]);
+
+  // Cleanup do timer de debounce ao desmontar
+  useEffect(() => {
+    return () => {
+      if (planSyncTimerRef.current !== null) {
+        window.clearTimeout(planSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sincronização do tema claro/escuro
   useEffect(() => {
@@ -714,51 +1186,75 @@ export default function FitHubMonoPage() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  // Persistência local automática
+  // Persistência local automática com isolamento por namespace (:offline vs :cloud:<userId>)
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !activeStorageScope) return;
     const envelope: WeeklyPlansState = {
       version: 3,
       activePlanId,
       plans: weeklyPlans,
     };
-    localStorage.setItem(LS_KEYS.WEEKLY_PLANS, JSON.stringify(envelope));
-    localStorage.setItem(LS_KEYS.WORKOUTS, JSON.stringify(workouts));
-    localStorage.setItem(LS_KEYS.SCHEDULE, JSON.stringify(schedule));
-  }, [weeklyPlans, activePlanId, workouts, schedule, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.CUSTOM_CATALOG, JSON.stringify(customCatalog));
-  }, [customCatalog, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.WEIGHTS, JSON.stringify(weights));
-  }, [weights, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.REPS, JSON.stringify(repsMap));
-  }, [repsMap, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
     localStorage.setItem(
-      LS_KEYS.COMPLETED_EXERCISES,
+      getScopedStorageKey(LS_KEYS.WEEKLY_PLANS, activeStorageScope),
+      JSON.stringify(envelope)
+    );
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.WORKOUTS, activeStorageScope),
+      JSON.stringify(workouts)
+    );
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.SCHEDULE, activeStorageScope),
+      JSON.stringify(schedule)
+    );
+  }, [weeklyPlans, activePlanId, workouts, schedule, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.CUSTOM_CATALOG, activeStorageScope),
+      JSON.stringify(customCatalog)
+    );
+  }, [customCatalog, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.WEIGHTS, activeStorageScope),
+      JSON.stringify(weights)
+    );
+  }, [weights, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.REPS, activeStorageScope),
+      JSON.stringify(repsMap)
+    );
+  }, [repsMap, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.COMPLETED_EXERCISES, activeStorageScope),
       JSON.stringify(completedByDate)
     );
-  }, [completedByDate, hydrated]);
+  }, [completedByDate, hydrated, activeStorageScope]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.ATTENDANCE, JSON.stringify(attendanceLogs));
-  }, [attendanceLogs, hydrated]);
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.ATTENDANCE, activeStorageScope),
+      JSON.stringify(attendanceLogs)
+    );
+  }, [attendanceLogs, hydrated, activeStorageScope]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    localStorage.setItem(LS_KEYS.EXERCISE_LOGS, JSON.stringify(exerciseLogs));
-  }, [exerciseLogs, hydrated]);
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.EXERCISE_LOGS, activeStorageScope),
+      JSON.stringify(exerciseLogs)
+    );
+  }, [exerciseLogs, hydrated, activeStorageScope]);
 
   // Cronômetro tick
   useEffect(() => {
@@ -782,7 +1278,11 @@ export default function FitHubMonoPage() {
   const activeWorkoutCode: WorkoutCode =
     schedule[selectedDayKey] ?? DEFAULT_SCHEDULE[selectedDayKey] ?? REST_CODE;
   const activeWorkout =
-    workouts[activeWorkoutCode] ?? workouts[REST_CODE] ?? DEFAULT_WORKOUTS.REST;
+    (Object.prototype.hasOwnProperty.call(workouts, activeWorkoutCode)
+      ? workouts[activeWorkoutCode]
+      : undefined) ??
+    workouts[REST_CODE] ??
+    DEFAULT_WORKOUTS.REST;
   const weekDates = useMemo(() => getWeekDatesFor(selectedDate), [selectedDate]);
 
   const currentAttendance = useMemo(
@@ -813,64 +1313,63 @@ export default function FitHubMonoPage() {
     }, 0);
   }, [activeWorkout.exercises, weights, repsMap]);
 
-  // Handlers de Auth
+  // Handlers de Auth e Isolamento de Sessão
   const handleEnterLocalMode = () => {
+    hydratedCloudUserRef.current = null;
+    applyScopeToReactState('offline');
     localStorage.setItem(LS_KEYS.ACCESS_MODE, 'local');
+    setIsPasswordRecovery(false);
     setAccessMode('local');
-    setAuthError(null);
-    setAuthSuccess(null);
   };
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!supabase || !isSupabaseConfigured) {
-      setAuthError(
-        'Supabase não configurado no .env.local. Use o Modo Offline.'
-      );
-      return;
-    }
-    setAuthLoading(true);
-    setAuthError(null);
-    setAuthSuccess(null);
-    try {
-      if (authSignupMode) {
-        const { data, error } = await supabase.auth.signUp({
-          email: emailInput.trim(),
-          password: passwordInput,
-        });
-        if (error) {
-          setAuthError(error.message);
-        } else if (data.session?.user) {
-          localStorage.setItem(LS_KEYS.ACCESS_MODE, 'cloud');
-          setAccessMode('cloud');
-        } else {
-          setAuthSuccess(
-            'Conta criada! Verifique seu e-mail para confirmar o cadastro ou faça login.'
-          );
-          setAuthSignupMode(false);
-        }
-      } else {
-        const { error } = await supabase.auth.signInWithPassword({
-          email: emailInput.trim(),
-          password: passwordInput,
-        });
-        if (error) {
-          setAuthError(error.message);
-        } else {
-          localStorage.setItem(LS_KEYS.ACCESS_MODE, 'cloud');
-          setAccessMode('cloud');
-        }
-      }
-    } finally {
-      setAuthLoading(false);
+  const handleEnterCloudMode = () => {
+    setIsPasswordRecovery(false);
+    localStorage.setItem(LS_KEYS.ACCESS_MODE, 'cloud');
+    setAccessMode('cloud');
+  };
+
+  const handlePasswordRecoveryDone = () => {
+    setIsPasswordRecovery(false);
+    localStorage.setItem(LS_KEYS.ACCESS_MODE, 'cloud');
+    setAccessMode('cloud');
+    if (user?.id) {
+      applyScopeToReactState(`cloud:${user.id}`);
+      void loadFromCloud(user.id);
     }
   };
 
   const handleLogout = async () => {
+    if (planSyncTimerRef.current !== null) {
+      window.clearTimeout(planSyncTimerRef.current);
+      planSyncTimerRef.current = null;
+    }
+
+    const pendingPlan = pendingPlanPayloadRef.current;
+    pendingPlanPayloadRef.current = null;
+    if (pendingPlan && user && accessMode === 'cloud') {
+      await pushPlansEnvelopeNow(pendingPlan.userId, {
+        version: 3,
+        activePlanId: pendingPlan.activeId,
+        plans: pendingPlan.plans,
+      });
+    }
+
+    const previousCloudUserId =
+      accessMode === 'cloud' && user?.id ? user.id : null;
+
     if (supabase && user) {
       await supabase.auth.signOut();
     }
+
+    if (previousCloudUserId) {
+      clearCloudScopeStorage(previousCloudUserId);
+    }
+
+    hydratedCloudUserRef.current = null;
     localStorage.removeItem(LS_KEYS.ACCESS_MODE);
+    resetInMemoryState();
+    setPendingSyncCount(0);
+    setIsPasswordRecovery(false);
     setUser(null);
     setAccessMode('pending');
   };
@@ -1051,12 +1550,20 @@ export default function FitHubMonoPage() {
 
   // Handlers de Treino Diário
   const handleWeightChange = (exerciseId: string, rawVal: string) => {
-    const clean = sanitizeNonNegativeNumber(rawVal, 0);
+    if (isDangerousObjectKey(exerciseId)) return;
+    const clean = Math.min(
+      MAX_WEIGHT_KG,
+      sanitizeNonNegativeNumber(rawVal, 0)
+    );
     setWeights((prev) => ({ ...prev, [exerciseId]: clean }));
   };
 
   const handleRepsChange = (exerciseId: string, rawVal: string) => {
-    const clean = sanitizeNonNegativeNumber(rawVal, 0, true);
+    if (isDangerousObjectKey(exerciseId)) return;
+    const clean = Math.min(
+      MAX_REPS,
+      sanitizeNonNegativeNumber(rawVal, 0, true)
+    );
     setRepsMap((prev) => ({ ...prev, [exerciseId]: clean }));
   };
 
@@ -1099,12 +1606,14 @@ export default function FitHubMonoPage() {
       status === 'completed'
         ? Math.round(activeWorkoutTonnage * 100) / 100
         : 0;
+    const cleanNotes =
+      sanitizeTextField(sessionNotes, MAX_NOTES_LENGTH, '') || null;
 
     const newAttendance: AttendanceLog = {
       log_date: selectedDate,
       workout_code: activeWorkoutCode,
       status,
-      notes: sessionNotes.trim() || null,
+      notes: cleanNotes,
       tonnage_kg: tonnage,
       created_at: new Date().toISOString(),
     };
@@ -1118,8 +1627,14 @@ export default function FitHubMonoPage() {
     let snapshotRows: ExerciseLog[] = [];
     if (status === 'completed' && activeWorkout.exercises.length > 0) {
       snapshotRows = activeWorkout.exercises.map((ex) => {
-        const w = sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0);
-        const r = sanitizeNonNegativeNumber(repsMap[ex.id] ?? ex.reps, 0, true);
+        const w = Math.min(
+          MAX_WEIGHT_KG,
+          sanitizeNonNegativeNumber(weights[ex.id] ?? ex.defaultKg, 0)
+        );
+        const r = Math.min(
+          MAX_REPS,
+          sanitizeNonNegativeNumber(repsMap[ex.id] ?? ex.reps, 0, true)
+        );
         return {
           log_date: selectedDate,
           workout_code: activeWorkoutCode,
@@ -1157,44 +1672,103 @@ export default function FitHubMonoPage() {
     }
 
     if (user && accessMode === 'cloud' && supabase) {
-      setSyncingCloud(true);
-      try {
-        await supabase.from('attendance_logs').upsert(
-          {
-            user_id: user.id,
+      const userId = user.id;
+      const queueAttendanceAndSnapshots = () => {
+        enqueuePendingSync(userId, (q) => {
+          q.attendanceUpserts[selectedDate] = {
             log_date: selectedDate,
             workout_code: activeWorkoutCode,
             status,
-            notes: sessionNotes.trim() || null,
+            notes: cleanNotes,
             tonnage_kg: tonnage,
-          },
-          { onConflict: 'user_id,log_date' }
-        );
+          };
+          if (status === 'completed' && snapshotRows.length > 0) {
+            q.exerciseSnapshots[`${selectedDate}:${activeWorkoutCode}`] = {
+              log_date: selectedDate,
+              workout_code: activeWorkoutCode,
+              rows: snapshotRows.map((row) => ({
+                log_date: row.log_date,
+                workout_code: row.workout_code,
+                exercise_id: row.exercise_id,
+                exercise_name: row.exercise_name,
+                muscle_group: row.muscle_group,
+                work_weight_kg: row.work_weight_kg,
+                reps_performed: row.reps_performed,
+                sets_performed: row.sets_performed,
+              })),
+            };
+          }
+        });
+      };
 
-        if (status === 'completed' && snapshotRows.length > 0) {
-          await supabase
-            .from('exercise_logs')
-            .delete()
-            .eq('user_id', user.id)
-            .eq('log_date', selectedDate)
-            .eq('workout_code', activeWorkoutCode);
-
-          await supabase.from('exercise_logs').insert(
-            snapshotRows.map((row) => ({
-              user_id: user.id,
-              log_date: row.log_date,
-              workout_code: row.workout_code,
-              exercise_id: row.exercise_id,
-              exercise_name: row.exercise_name,
-              muscle_group: row.muscle_group,
-              work_weight_kg: row.work_weight_kg,
-              reps_performed: row.reps_performed,
-              sets_performed: row.sets_performed,
-            }))
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueAttendanceAndSnapshots();
+      } else {
+        setSyncingCloud(true);
+        try {
+          const attUpsert = await supabase.from('attendance_logs').upsert(
+            {
+              user_id: userId,
+              log_date: selectedDate,
+              workout_code: activeWorkoutCode,
+              status,
+              notes: cleanNotes,
+              tonnage_kg: tonnage,
+            },
+            { onConflict: 'user_id,log_date' }
           );
+
+          if (attUpsert.error && !isSchemaMissingError(attUpsert.error)) {
+            queueAttendanceAndSnapshots();
+          } else if (status === 'completed' && snapshotRows.length > 0) {
+            const delRes = await supabase
+              .from('exercise_logs')
+              .delete()
+              .eq('user_id', userId)
+              .eq('log_date', selectedDate)
+              .eq('workout_code', activeWorkoutCode);
+
+            const insRes = await supabase.from('exercise_logs').insert(
+              snapshotRows.map((row) => ({
+                user_id: userId,
+                log_date: row.log_date,
+                workout_code: row.workout_code,
+                exercise_id: row.exercise_id,
+                exercise_name: row.exercise_name,
+                muscle_group: row.muscle_group,
+                work_weight_kg: row.work_weight_kg,
+                reps_performed: row.reps_performed,
+                sets_performed: row.sets_performed,
+              }))
+            );
+
+            if (
+              (delRes.error && !isSchemaMissingError(delRes.error)) ||
+              (insRes.error && !isSchemaMissingError(insRes.error))
+            ) {
+              enqueuePendingSync(userId, (q) => {
+                q.exerciseSnapshots[`${selectedDate}:${activeWorkoutCode}`] = {
+                  log_date: selectedDate,
+                  workout_code: activeWorkoutCode,
+                  rows: snapshotRows.map((row) => ({
+                    log_date: row.log_date,
+                    workout_code: row.workout_code,
+                    exercise_id: row.exercise_id,
+                    exercise_name: row.exercise_name,
+                    muscle_group: row.muscle_group,
+                    work_weight_kg: row.work_weight_kg,
+                    reps_performed: row.reps_performed,
+                    sets_performed: row.sets_performed,
+                  })),
+                };
+              });
+            }
+          }
+        } catch {
+          queueAttendanceAndSnapshots();
+        } finally {
+          setSyncingCloud(false);
         }
-      } finally {
-        setSyncingCloud(false);
       }
     }
 
@@ -1496,6 +2070,13 @@ export default function FitHubMonoPage() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_IMPORT_FILE_BYTES) {
+        setBackupNotice({
+          type: 'err',
+          text: 'O arquivo JSON excede o limite máximo de segurança de 2 MB.',
+        });
+        return;
+      }
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
       const result = validateAndSanitizeBackup(parsed);
@@ -1530,12 +2111,17 @@ export default function FitHubMonoPage() {
 
       setWeeklyPlans(nextPlansSnapshot);
       setActivePlanId(nextActiveIdSnapshot);
-      void syncWeeklyPlansToCloud(nextPlansSnapshot, nextActiveIdSnapshot);
+      syncWeeklyPlansToCloud(nextPlansSnapshot, nextActiveIdSnapshot);
 
       if (result.data.customCatalog) {
         setCustomCatalog((prev) =>
           mergeCatalogs(prev, result.data?.customCatalog ?? [])
         );
+        for (const item of result.data.customCatalog) {
+          if (!item.isSystem) {
+            void syncCustomExerciseToCloud(item);
+          }
+        }
       }
 
       setWeights(result.data.weights);
@@ -1543,12 +2129,13 @@ export default function FitHubMonoPage() {
       setExerciseLogs(result.data.exerciseLogs);
 
       if (user && accessMode === 'cloud' && supabase) {
+        const userId = user.id;
         setSyncingCloud(true);
         try {
           if (result.data.attendanceLogs.length > 0) {
-            await supabase.from('attendance_logs').upsert(
+            const { error } = await supabase.from('attendance_logs').upsert(
               result.data.attendanceLogs.map((a) => ({
-                user_id: user.id,
+                user_id: userId,
                 log_date: a.log_date,
                 workout_code: a.workout_code,
                 status: a.status,
@@ -1557,7 +2144,32 @@ export default function FitHubMonoPage() {
               })),
               { onConflict: 'user_id,log_date' }
             );
+            if (error && !isSchemaMissingError(error)) {
+              enqueuePendingSync(userId, (q) => {
+                for (const a of result.data?.attendanceLogs ?? []) {
+                  q.attendanceUpserts[a.log_date] = {
+                    log_date: a.log_date,
+                    workout_code: a.workout_code,
+                    status: a.status,
+                    notes: a.notes ?? null,
+                    tonnage_kg: a.tonnage_kg,
+                  };
+                }
+              });
+            }
           }
+        } catch {
+          enqueuePendingSync(userId, (q) => {
+            for (const a of result.data?.attendanceLogs ?? []) {
+              q.attendanceUpserts[a.log_date] = {
+                log_date: a.log_date,
+                workout_code: a.workout_code,
+                status: a.status,
+                notes: a.notes ?? null,
+                tonnage_kg: a.tonnage_kg,
+              };
+            }
+          });
         } finally {
           setSyncingCloud(false);
         }
@@ -1613,165 +2225,18 @@ export default function FitHubMonoPage() {
     );
   }
 
-  // Tela Auth Gate + Acesso Offline imediato
-  if (accessMode === 'pending') {
+  // Tela Auth Gate Profissional (Login, Cadastro Forte, Recuperação de Senha, Google OAuth e Modo Offline)
+  if (accessMode === 'pending' || isPasswordRecovery) {
     return (
-      <main
-        style={rootThemeStyle}
-        data-theme={theme}
-        className="min-h-screen bg-black text-white flex items-center justify-center p-4"
-      >
-        <div className="w-full max-w-md border border-zinc-800 bg-zinc-950 rounded-xl p-6 sm:p-8 space-y-6">
-          <div className="border-b border-zinc-800 pb-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-md bg-white text-black flex items-center justify-center">
-                  <Dumbbell className="w-4 h-4" />
-                </div>
-                <span className="font-mono text-sm font-bold tracking-wider uppercase">
-                  FITHUB MONO
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-widest px-2 py-1 rounded border border-zinc-800 text-zinc-400">
-                  v2.0 PWA
-                </span>
-                <button
-                  type="button"
-                  onClick={handleToggleTheme}
-                  aria-label={
-                    theme === 'dark'
-                      ? 'Alternar para modo claro'
-                      : 'Alternar para modo escuro'
-                  }
-                  title={theme === 'dark' ? 'Modo claro' : 'Modo escuro'}
-                  className="p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:text-white transition-colors"
-                >
-                  {theme === 'dark' ? (
-                    <Moon className="w-3.5 h-3.5" />
-                  ) : (
-                    <Sun className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {!isSupabaseConfigured && (
-            <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
-              <CloudOff className="w-4 h-4 text-zinc-400 shrink-0" />
-              <span>
-                Variáveis do Supabase vazias no momento. O app opera via Modo
-                Offline.
-              </span>
-            </div>
-          )}
-
-          {isSupabaseConfigured && (
-            <form onSubmit={handleAuthSubmit} className="space-y-4">
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-zinc-800 bg-black">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthSignupMode(false);
-                    setAuthError(null);
-                  }}
-                  className={`py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    !authSignupMode
-                      ? 'bg-white text-black'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  Entrar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthSignupMode(true);
-                    setAuthError(null);
-                  }}
-                  className={`py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    authSignupMode
-                      ? 'bg-white text-black'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  Criar Conta
-                </button>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-mono uppercase tracking-wider text-zinc-400 mb-1.5">
-                    E-mail
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="atleta@exemplo.com"
-                    className="w-full bg-black border border-zinc-800 rounded-lg px-3 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-mono uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Senha
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full bg-black border border-zinc-800 rounded-lg px-3 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-white"
-                  />
-                </div>
-              </div>
-
-              {authError && (
-                <p className="text-xs font-mono text-zinc-200 border border-zinc-700 bg-zinc-900 rounded-lg px-3 py-2">
-                  {authError}
-                </p>
-              )}
-
-              {authSuccess && (
-                <p className="text-xs font-mono text-zinc-200 border border-zinc-700 bg-zinc-900 rounded-lg px-3 py-2">
-                  {authSuccess}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full bg-white text-black font-medium text-sm py-2.5 rounded-lg hover:bg-zinc-200 transition-colors disabled:opacity-50"
-              >
-                {authLoading
-                  ? 'Processando...'
-                  : authSignupMode
-                    ? 'Criar Conta e Começar'
-                    : 'Entrar'}
-              </button>
-            </form>
-          )}
-
-          <div className="pt-2 border-t border-zinc-800">
-            <button
-              type="button"
-              onClick={handleEnterLocalMode}
-              className={`w-full py-2.5 px-4 rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2 ${
-                isSupabaseConfigured
-                  ? 'bg-zinc-900 text-white border border-zinc-800 hover:border-zinc-600'
-                  : 'bg-white text-black hover:bg-zinc-200'
-              }`}
-            >
-              <Database className="w-4 h-4" />
-              Modo Offline
-            </button>
-          </div>
-        </div>
-      </main>
+      <AuthGate
+        theme={theme}
+        rootThemeStyle={rootThemeStyle}
+        isPasswordRecovery={isPasswordRecovery}
+        onToggleTheme={handleToggleTheme}
+        onEnterCloudMode={handleEnterCloudMode}
+        onEnterLocalMode={handleEnterLocalMode}
+        onPasswordRecoveryDone={handlePasswordRecoveryDone}
+      />
     );
   }
 
@@ -1789,7 +2254,7 @@ export default function FitHubMonoPage() {
               <Dumbbell className="w-4 h-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h1 className="font-mono text-sm font-bold tracking-wider uppercase">
                   FITHUB MONO
                 </h1>
@@ -1806,11 +2271,26 @@ export default function FitHubMonoPage() {
                     </>
                   )}
                 </span>
+                {accessMode === 'cloud' && user && pendingSyncCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void flushPendingQueue(user.id)}
+                    title="Sincronizar alterações pendentes da fila offline agora"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-600 bg-zinc-900 font-mono text-[10px] text-white hover:border-white transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-2.5 h-2.5 ${
+                        syncingCloud ? 'animate-spin' : ''
+                      }`}
+                    />
+                    SYNC PENDENTE ({pendingSyncCount})
+                  </button>
+                )}
               </div>
               <p className="text-[11px] text-zinc-500 font-mono">
                 {accessMode === 'cloud' && user
                   ? user.email
-                  : 'Persistência Offline Segura'}
+                  : 'Persistência Isolada (:offline)'}
               </p>
             </div>
           </div>
@@ -2127,6 +2607,7 @@ export default function FitHubMonoPage() {
                 <div className="md:col-span-2">
                   <input
                     type="text"
+                    maxLength={MAX_NOTES_LENGTH}
                     value={sessionNotes}
                     onChange={(e) =>
                       setSessionNotesByDate((prev) => ({
@@ -2352,6 +2833,7 @@ export default function FitHubMonoPage() {
                                 <input
                                   type="number"
                                   min={0}
+                                  max={MAX_WEIGHT_KG}
                                   step={0.5}
                                   value={workKg}
                                   onChange={(e) =>
@@ -2381,6 +2863,7 @@ export default function FitHubMonoPage() {
                               <input
                                 type="number"
                                 min={0}
+                                max={MAX_REPS}
                                 step={1}
                                 value={repsDone}
                                 onChange={(e) =>
@@ -2791,7 +3274,11 @@ export default function FitHubMonoPage() {
                         </span>
                       </div>
                       <select
-                        value={workouts[val] ? val : REST_CODE}
+                        value={
+                          Object.prototype.hasOwnProperty.call(workouts, val)
+                            ? val
+                            : REST_CODE
+                        }
                         onChange={(e) =>
                           handleScheduleChange(day.key, e.target.value)
                         }
