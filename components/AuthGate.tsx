@@ -52,6 +52,10 @@ export default function AuthGate({
 
   const [authLoading, setAuthLoading] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState(false);
+  const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(
+    null
+  );
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccess, setAuthSuccess] = useState<string | null>(null);
 
@@ -98,7 +102,7 @@ export default function AuthGate({
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
-          redirectTo: window.location.origin,
+          redirectTo: `${window.location.origin}/auth/confirm`,
         },
       });
       if (error) {
@@ -108,6 +112,41 @@ export default function AuthGate({
     } catch {
       registerFailure('network error');
       setOauthLoading(false);
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const targetEmail = (pendingConfirmEmail ?? emailInput).trim();
+    if (
+      !supabase ||
+      !isSupabaseConfigured ||
+      !targetEmail ||
+      cooldownSeconds > 0
+    ) {
+      return;
+    }
+    setResendingEmail(true);
+    setAuthError(null);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: targetEmail,
+        options: {
+          emailRedirectTo: `${window.location.origin}/auth/confirm`,
+        },
+      });
+      if (error) {
+        registerFailure(error.message);
+      } else {
+        setCooldownSeconds(30);
+        setAuthSuccess(
+          `Novo link de confirmação enviado para ${targetEmail}. Verifique sua caixa de entrada e Spam.`
+        );
+      }
+    } catch {
+      registerFailure('network error');
+    } finally {
+      setResendingEmail(false);
     }
   };
 
@@ -141,39 +180,47 @@ export default function AuthGate({
     setAuthLoading(true);
     try {
       if (effectiveMode === 'login') {
+        const cleanEmail = emailInput.trim();
         const { error } = await supabase.auth.signInWithPassword({
-          email: emailInput.trim(),
+          email: cleanEmail,
           password: passwordInput,
         });
         if (error) {
+          if (error.message.toLowerCase().includes('email not confirmed')) {
+            setPendingConfirmEmail(cleanEmail);
+          }
           registerFailure(error.message);
         } else {
           setFailedCount(0);
+          setPendingConfirmEmail(null);
           onEnterCloudMode();
         }
         return;
       }
 
       if (effectiveMode === 'signup') {
+        const cleanEmail = emailInput.trim();
         const { data, error } = await supabase.auth.signUp({
-          email: emailInput.trim(),
+          email: cleanEmail,
           password: passwordInput,
           options: {
-            emailRedirectTo: window.location.origin,
+            emailRedirectTo: `${window.location.origin}/auth/confirm`,
           },
         });
         if (error) {
           registerFailure(error.message);
         } else if (data.session?.user) {
           setFailedCount(0);
+          setPendingConfirmEmail(null);
           onEnterCloudMode();
         } else {
           setFailedCount(0);
+          setPendingConfirmEmail(cleanEmail);
           setPasswordInput('');
           setConfirmPasswordInput('');
           setViewMode('login');
           setAuthSuccess(
-            'Conta criada com segurança! Verifique seu e-mail para confirmar o cadastro antes de entrar.'
+            'Conta criada com segurança! Enviamos um link de confirmação ao seu e-mail para ativar o acesso.'
           );
         }
         return;
@@ -188,7 +235,7 @@ export default function AuthGate({
         const { error } = await supabase.auth.resetPasswordForEmail(
           cleanEmail,
           {
-            redirectTo: window.location.origin,
+            redirectTo: `${window.location.origin}/auth/confirm?mode=recovery`,
           }
         );
         if (error) {
@@ -501,6 +548,21 @@ export default function AuthGate({
                 <p className="text-xs font-mono text-white border border-zinc-600 bg-zinc-900 rounded-lg px-3 py-2">
                   {authSuccess}
                 </p>
+              )}
+
+              {pendingConfirmEmail && effectiveMode === 'login' && (
+                <button
+                  type="button"
+                  disabled={resendingEmail || cooldownSeconds > 0}
+                  onClick={() => void handleResendConfirmation()}
+                  className="w-full py-2 px-3 rounded-lg border border-zinc-700 bg-black font-mono text-[11px] text-zinc-200 hover:border-white hover:text-white transition-colors disabled:opacity-50"
+                >
+                  {resendingEmail
+                    ? 'Reenviando link...'
+                    : cooldownSeconds > 0
+                      ? `Reenviar disponível em ${cooldownSeconds}s`
+                      : `Reenviar link de confirmação para ${pendingConfirmEmail}`}
+                </button>
               )}
 
               <button

@@ -109,6 +109,24 @@ export function mapAuthErrorMessage(rawMessage: string): string {
     return 'Seu e-mail ainda não foi confirmado. Verifique sua caixa de entrada.';
   }
   if (
+    lower.includes('otp_expired') ||
+    lower.includes('expired') ||
+    lower.includes('invalid or has expired') ||
+    lower.includes('token has expired')
+  ) {
+    return 'Este link de confirmação expirou ou já foi utilizado. Faça login caso já tenha confirmado sua conta ou solicite um novo link.';
+  }
+  if (
+    lower.includes('flow_state_not_found') ||
+    lower.includes('code verifier') ||
+    lower.includes('both auth code and code verifier')
+  ) {
+    return 'A sessão de verificação expirou ou o link foi aberto em outro navegador. Faça login diretamente com seu e-mail e senha.';
+  }
+  if (lower.includes('access_denied')) {
+    return 'Acesso negado ou link de verificação inválido. Solicite um novo envio na tela de acesso.';
+  }
+  if (
     lower.includes('user already registered') ||
     lower.includes('already been registered')
   ) {

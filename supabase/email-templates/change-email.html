@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="supported-color-schemes" content="dark" />
+    <title>FitHub Mono — Alteração de E-mail</title>
+  </head>
+  <body
+    style="margin:0;padding:0;background-color:#000000;color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;"
+  >
+    <table
+      role="presentation"
+      width="100%"
+      cellpadding="0"
+      cellspacing="0"
+      border="0"
+      bgcolor="#000000"
+      style="background-color:#000000;padding:36px 16px;"
+    >
+      <tr>
+        <td align="center">
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+            bgcolor="#09090b"
+            style="max-width:520px;width:100%;background-color:#09090b;border:1px solid #27272a;border-radius:12px;overflow:hidden;"
+          >
+            <tr>
+              <td
+                style="padding:24px 28px 20px 28px;border-bottom:1px solid #27272a;"
+              >
+                <table
+                  role="presentation"
+                  width="100%"
+                  cellpadding="0"
+                  cellspacing="0"
+                  border="0"
+                >
+                  <tr>
+                    <td valign="middle">
+                      <table
+                        role="presentation"
+                        cellpadding="0"
+                        cellspacing="0"
+                        border="0"
+                      >
+                        <tr>
+                          <td
+                            width="32"
+                            height="32"
+                            align="center"
+                            valign="middle"
+                            bgcolor="#ffffff"
+                            style="width:32px;height:32px;background-color:#ffffff;color:#000000;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;font-weight:900;letter-spacing:-1px;"
+                          >
+                            I=I
+                          </td>
+                          <td style="padding-left:10px;">
+                            <div
+                              style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;font-weight:700;letter-spacing:0.08em;color:#ffffff;text-transform:uppercase;"
+                            >
+                              FITHUB MONO
+                            </div>
+                            <div
+                              style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:#71717a;margin-top:2px;"
+                            >
+                              Atualização de Conta
+                            </div>
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                    <td align="right" valign="middle">
+                      <span
+                        style="display:inline-block;padding:4px 8px;border:1px solid #27272a;border-radius:4px;background-color:#000000;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:#a1a1aa;letter-spacing:0.08em;text-transform:uppercase;"
+                      >
+                        AUTH // E-MAIL
+                      </span>
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+
+            <tr>
+              <td style="padding:28px;">
+                <h1
+                  style="margin:0 0 12px 0;font-size:21px;line-height:1.3;font-weight:700;color:#ffffff;letter-spacing:-0.02em;"
+                >
+                  Confirme a alteração do seu e-mail
+                </h1>
+
+                <p
+                  style="margin:0 0 22px 0;font-size:14px;line-height:1.65;color:#a1a1aa;"
+                >
+                  Confirme a atualização do endereço da sua conta no <strong style="color:#ffffff;">FitHub Mono</strong> para <strong style="color:#ffffff;">{{ .NewEmail }}</strong>:
+                </p>
+
+                <table
+                  role="presentation"
+                  width="100%"
+                  cellpadding="0"
+                  cellspacing="0"
+                  border="0"
+                  style="margin-bottom:24px;"
+                >
+                  <tr>
+                    <td align="left">
+                      <a
+                        href="{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email_change"
+                        target="_blank"
+                        style="display:inline-block;background-color:#ffffff;color:#000000;font-size:13px;font-weight:700;text-decoration:none;padding:13px 24px;border-radius:8px;"
+                      >
+                        Confirmar Novo E-mail &rarr;
+                      </a>
+                    </td>
+                  </tr>
+                </table>
+
+                <p
+                  style="margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;color:#a1a1aa;word-break:break-all;"
+                >
+                  {{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&amp;type=email_change
+                </p>
+              </td>
+            </tr>
+
+            <tr>
+              <td
+                style="padding:18px 28px;border-top:1px solid #27272a;background-color:#050507;"
+              >
+                <p
+                  style="margin:0;font-size:11px;line-height:1.6;color:#71717a;"
+                >
+                  Se você não solicitou esta alteração, recomendamos alterar sua senha imediatamente.
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

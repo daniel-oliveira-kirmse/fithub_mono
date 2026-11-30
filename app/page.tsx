@@ -1289,6 +1289,27 @@ export default function FitHubMonoPage() {
 
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
+        const rawHash = window.location.hash.startsWith('#')
+          ? window.location.hash.slice(1)
+          : window.location.hash;
+        const hashParams = new URLSearchParams(rawHash);
+
+        // Caso o Supabase redirecione callbacks, tokens ou erros para a raiz (/),
+        // encaminhamos para a tela personalizada /auth/confirm
+        if (
+          params.has('token_hash') ||
+          params.has('error_code') ||
+          params.has('error_description') ||
+          hashParams.has('access_token') ||
+          hashParams.has('error_code') ||
+          hashParams.has('error_description')
+        ) {
+          window.location.replace(
+            `/auth/confirm${window.location.search}${window.location.hash}`
+          );
+          return;
+        }
+
         const shareParam = params.get('share');
         if (shareParam) {
           setShareModalState({

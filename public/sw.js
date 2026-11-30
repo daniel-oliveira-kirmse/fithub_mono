@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fithub-mono-pwa-v3';
+const CACHE_NAME = 'fithub-mono-pwa-v4';
 const PRECACHE_ASSETS = [
   '/',
   '/manifest.json',
@@ -37,18 +37,25 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Nunca intercepta chamadas externas (ex.: Supabase Auth/REST)
-  if (url.origin !== self.location.origin) return;
+  // Nunca intercepta chamadas externas nem rotas sensíveis de autenticação
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/auth/')
+  ) {
+    return;
+  }
 
-  // Navegação HTML: Network-first com fallback offline para o shell principal
+  // Navegação HTML: Network-first (só atualiza o cache de '/' quando pathname === '/' e status 200)
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const cloned = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put('/', cloned);
-          });
+          if (url.pathname === '/' && response && response.status === 200) {
+            const cloned = response.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put('/', cloned);
+            });
+          }
           return response;
         })
         .catch(() =>
