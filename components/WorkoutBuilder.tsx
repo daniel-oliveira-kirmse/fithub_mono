@@ -9,6 +9,7 @@ import {
   Check,
   Clock,
   CopyPlus,
+  PlayCircle,
   Plus,
   QrCode,
   Search,
@@ -76,6 +77,12 @@ interface WorkoutBuilderProps {
   onCreateCustomCatalogExercise: (item: ExerciseCatalogItem) => void;
   onGoToImporter: () => void;
   onOpenSharePlan?: (planId: string) => void;
+  onPreviewExerciseVideo?: (item: {
+    catalogId?: string;
+    name: string;
+    muscleGroup: string;
+    equipment?: string;
+  }) => void;
 }
 
 const WARMUP_OPTIONS: { label: string; value: string }[] = [
@@ -156,6 +163,7 @@ export default function WorkoutBuilder({
   onCreateCustomCatalogExercise,
   onGoToImporter,
   onOpenSharePlan,
+  onPreviewExerciseVideo,
 }: WorkoutBuilderProps) {
   const [viewingPlanId, setViewingPlanId] = useState<string>(activePlanId);
   const effectivePlan = useMemo(
@@ -1443,9 +1451,28 @@ export default function WorkoutBuilder({
                                   <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400">
                                     #{idx + 1}
                                   </span>
-                                  <h4 className="text-sm font-medium text-white truncate">
-                                    {ex.name}
-                                  </h4>
+                                  {onPreviewExerciseVideo ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onPreviewExerciseVideo({
+                                          catalogId: ex.catalogId,
+                                          name: ex.name,
+                                          muscleGroup: ex.muscleGroup,
+                                          equipment: ex.equipment,
+                                        })
+                                      }
+                                      title={`Ver vídeo e execução de ${ex.name}`}
+                                      className="text-sm font-medium text-white hover:underline truncate text-left inline-flex items-center gap-1.5 group"
+                                    >
+                                      <span className="truncate">{ex.name}</span>
+                                      <PlayCircle className="w-3.5 h-3.5 shrink-0 text-zinc-400 group-hover:text-white transition-colors" />
+                                    </button>
+                                  ) : (
+                                    <h4 className="text-sm font-medium text-white truncate">
+                                      {ex.name}
+                                    </h4>
+                                  )}
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2 mt-1 font-mono text-[11px] text-zinc-400">
                                   <span>{ex.muscleGroup}</span>
@@ -1902,20 +1929,41 @@ export default function WorkoutBuilder({
                               </div>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => handleAddFromCatalog(item)}
-                              className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md font-mono text-[11px] transition-colors ${
-                                countInDay > 0
-                                  ? 'border border-zinc-600 bg-zinc-900 text-white hover:border-white'
-                                  : 'bg-white text-black font-medium hover:bg-zinc-200'
-                              }`}
-                            >
-                              <Plus className="w-3 h-3" />
-                              {countInDay > 0
-                                ? `No dia (${countInDay})`
-                                : 'Adicionar'}
-                            </button>
+                            <div className="shrink-0 flex items-center gap-1.5">
+                              {onPreviewExerciseVideo && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onPreviewExerciseVideo({
+                                      catalogId: item.id,
+                                      name: item.name,
+                                      muscleGroup: item.muscleGroup,
+                                      equipment: item.equipment,
+                                    })
+                                  }
+                                  title={`Ver vídeo de execução de ${item.name}`}
+                                  aria-label={`Ver vídeo de execução de ${item.name}`}
+                                  className="p-1.5 rounded-md border border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-white hover:text-white transition-colors"
+                                >
+                                  <PlayCircle className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleAddFromCatalog(item)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md font-mono text-[11px] transition-colors ${
+                                  countInDay > 0
+                                    ? 'border border-zinc-600 bg-zinc-900 text-white hover:border-white'
+                                    : 'bg-white text-black font-medium hover:bg-zinc-200'
+                                }`}
+                              >
+                                <Plus className="w-3 h-3" />
+                                {countInDay > 0
+                                  ? `No dia (${countInDay})`
+                                  : 'Adicionar'}
+                              </button>
+                            </div>
                           </div>
                         );
                       })

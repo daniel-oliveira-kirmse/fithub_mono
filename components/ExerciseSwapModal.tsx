@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { ArrowLeftRight, RotateCcw, Search, X } from 'lucide-react';
+import { ArrowLeftRight, PlayCircle, RotateCcw, Search, X } from 'lucide-react';
 import {
   EQUIPMENT_TYPES,
   type ExerciseCatalogItem,
@@ -16,6 +16,12 @@ interface ExerciseSwapModalProps {
   catalog: ExerciseCatalogItem[];
   onSelectSubstitute: (item: ExerciseCatalogItem) => void;
   onRestoreOriginal: () => void;
+  onPreviewExerciseVideo?: (item: {
+    catalogId?: string;
+    name: string;
+    muscleGroup: string;
+    equipment?: string;
+  }) => void;
   onClose: () => void;
 }
 
@@ -26,6 +32,7 @@ export default function ExerciseSwapModal({
   catalog,
   onSelectSubstitute,
   onRestoreOriginal,
+  onPreviewExerciseVideo,
   onClose,
 }: ExerciseSwapModalProps) {
   const [search, setSearch] = useState('');
@@ -199,17 +206,38 @@ export default function ExerciseSwapModal({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectSubstitute(item);
-                    onClose();
-                  }}
-                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white text-black font-mono text-[11px] font-bold hover:bg-zinc-200 transition-colors"
-                >
-                  <ArrowLeftRight className="w-3 h-3" />
-                  Usar Hoje
-                </button>
+                <div className="shrink-0 flex items-center gap-1.5">
+                  {onPreviewExerciseVideo && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPreviewExerciseVideo({
+                          catalogId: item.id,
+                          name: item.name,
+                          muscleGroup: item.muscleGroup,
+                          equipment: item.equipment,
+                        })
+                      }
+                      title={`Ver vídeo de execução de ${item.name}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-zinc-800 bg-zinc-950 text-zinc-300 font-mono text-[11px] hover:border-white hover:text-white transition-colors"
+                    >
+                      <PlayCircle className="w-3 h-3" />
+                      Vídeo
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectSubstitute(item);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white text-black font-mono text-[11px] font-bold hover:bg-zinc-200 transition-colors"
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                    Usar Hoje
+                  </button>
+                </div>
               </div>
             ))
           )}

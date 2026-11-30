@@ -145,6 +145,7 @@ export interface BackupPayload {
   exerciseLogs: ExerciseLog[];
   bodyWeightLogs?: BodyWeightLog[];
   setLogsByDate?: Record<string, Record<string, SetEntry[]>>;
+  customVideoUrls?: Record<string, string>;
 }
 
 export const WORKOUT_CODES: WorkoutCode[] = [
@@ -1836,6 +1837,9 @@ export function validateAndSanitizeBackup(raw: unknown): {
   const sanitizedSetLogsByDate = validateAndSanitizeSetLogsByDate(
     obj.setLogsByDate
   );
+  const sanitizedVideoUrls = validateAndSanitizeVideoUrlsMap(
+    obj.customVideoUrls
+  );
 
   return {
     valid: true,
@@ -1860,8 +1864,34 @@ export function validateAndSanitizeBackup(raw: unknown): {
         Object.keys(sanitizedSetLogsByDate).length > 0
           ? sanitizedSetLogsByDate
           : undefined,
+      customVideoUrls:
+        Object.keys(sanitizedVideoUrls).length > 0
+          ? sanitizedVideoUrls
+          : undefined,
     },
   };
+}
+
+export function validateAndSanitizeVideoUrlsMap(
+  raw: unknown
+): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const map: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || isDangerousObjectKey(k) || typeof v !== 'string') continue;
+    const cleanKey = sanitizeTextField(k, 160, '');
+    const cleanUrl = sanitizeTextField(v, 600, '');
+    if (!cleanKey || isDangerousObjectKey(cleanKey) || !cleanUrl) continue;
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.protocol === 'https:') {
+        map[cleanKey] = parsed.toString();
+      }
+    } catch {
+      // Ignora URLs inválidas
+    }
+  }
+  return map;
 }
 
 export function estimateOneRepMax(weightKg: number, reps: number): number {

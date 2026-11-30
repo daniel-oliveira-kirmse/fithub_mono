@@ -26,6 +26,8 @@ const cspHeader = [
   `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
+  "media-src 'self' data: blob: https:",
+  "frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com",
   "font-src 'self' data:",
   `connect-src ${buildConnectSrc()}`,
   "worker-src 'self' blob:",

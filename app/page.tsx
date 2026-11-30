@@ -42,6 +42,7 @@ import {
   Minus,
   Moon,
   Pencil,
+  PlayCircle,
   Plus,
   QrCode,
   RefreshCw,
@@ -59,6 +60,9 @@ import {
 } from 'lucide-react';
 import AuthGate from '@/components/AuthGate';
 import ExerciseSwapModal from '@/components/ExerciseSwapModal';
+import ExerciseVideoModal, {
+  type ExerciseVideoModalContext,
+} from '@/components/ExerciseVideoModal';
 import PlateCalculatorModal from '@/components/PlateCalculatorModal';
 import RestTimer from '@/components/RestTimer';
 import SharePlanModal from '@/components/SharePlanModal';
@@ -123,6 +127,7 @@ import {
   validateAndSanitizeBodyWeightLogs,
   validateAndSanitizeCatalogItems,
   validateAndSanitizeSetLogsByDate,
+  validateAndSanitizeVideoUrlsMap,
   validateAndSanitizeWorkouts,
 } from '@/lib/workout-data';
 import {
@@ -184,6 +189,7 @@ const LS_KEYS = {
   SET_LOGS: 'fithub_mono_set_logs_v1',
   SWAPS_BY_DATE: 'fithub_mono_swaps_by_date_v1',
   DELOAD_MODE: 'fithub_mono_deload_mode_v1',
+  VIDEO_URLS: 'fithub_mono_video_urls_v1',
 };
 
 const PENDING_SYNC_KEY = 'fithub_mono_pending_sync_v1';
@@ -202,6 +208,7 @@ const SCOPED_DATA_KEYS = [
   LS_KEYS.SET_LOGS,
   LS_KEYS.SWAPS_BY_DATE,
   LS_KEYS.DELOAD_MODE,
+  LS_KEYS.VIDEO_URLS,
 ] as const;
 
 interface PendingAttendanceItem {
@@ -343,6 +350,7 @@ function loadHydratedDataForScope(scope: string): {
   setLogsByDate: Record<string, Record<string, SetEntry[]>>;
   swapsByDate: Record<string, Record<string, ExerciseDefinition>>;
   deloadMode: boolean;
+  customVideoUrls: Record<string, string>;
 } {
   const savedSchedule = safeJsonParse<ScheduleMap>(
     readScopedStorageItem(LS_KEYS.SCHEDULE, scope),
@@ -447,6 +455,9 @@ function loadHydratedDataForScope(scope: string): {
   >(readScopedStorageItem(LS_KEYS.SWAPS_BY_DATE, scope), {});
   const savedDeload =
     readScopedStorageItem(LS_KEYS.DELOAD_MODE, scope) === 'true';
+  const savedVideoUrls = validateAndSanitizeVideoUrlsMap(
+    safeJsonParse<unknown>(readScopedStorageItem(LS_KEYS.VIDEO_URLS, scope), {})
+  );
 
   return {
     plans: loadedPlans,
@@ -464,6 +475,7 @@ function loadHydratedDataForScope(scope: string): {
         ? savedSwaps
         : {},
     deloadMode: savedDeload,
+    customVideoUrls: savedVideoUrls,
   };
 }
 
@@ -614,6 +626,9 @@ export default function FitHubMonoPage() {
     Record<string, Record<string, ExerciseDefinition>>
   >({});
   const [deloadMode, setDeloadMode] = useState(false);
+  const [customVideoUrls, setCustomVideoUrls] = useState<
+    Record<string, string>
+  >({});
   const [expandedSetRows, setExpandedSetRows] = useState<
     Record<string, boolean>
   >({});
@@ -650,6 +665,8 @@ export default function FitHubMonoPage() {
   } | null>(null);
   const [swapModalOriginalEx, setSwapModalOriginalEx] =
     useState<ExerciseDefinition | null>(null);
+  const [videoModalExercise, setVideoModalExercise] =
+    useState<ExerciseVideoModalContext | null>(null);
   const [shareModalState, setShareModalState] = useState<{
     open: boolean;
     planId?: string;
@@ -711,6 +728,7 @@ export default function FitHubMonoPage() {
     setSetLogsByDate(data.setLogsByDate);
     setSwapsByDate(data.swapsByDate);
     setDeloadMode(data.deloadMode);
+    setCustomVideoUrls(data.customVideoUrls);
     setExpandedSetRows({});
     setSessionNotesByDate({});
   }, []);
@@ -728,6 +746,7 @@ export default function FitHubMonoPage() {
     setSetLogsByDate({});
     setSwapsByDate({});
     setDeloadMode(false);
+    setCustomVideoUrls({});
     setExpandedSetRows({});
     setSessionNotesByDate({});
     setActiveTab('daily');
@@ -1491,6 +1510,30 @@ export default function FitHubMonoPage() {
       deloadMode ? 'true' : 'false'
     );
   }, [deloadMode, hydrated, activeStorageScope]);
+
+  useEffect(() => {
+    if (!hydrated || !activeStorageScope) return;
+    localStorage.setItem(
+      getScopedStorageKey(LS_KEYS.VIDEO_URLS, activeStorageScope),
+      JSON.stringify(customVideoUrls)
+    );
+  }, [customVideoUrls, hydrated, activeStorageScope]);
+
+  const handleSaveCustomVideoUrl = useCallback(
+    (lookupKey: string, url: string | null) => {
+      if (!lookupKey || isDangerousObjectKey(lookupKey)) return;
+      setCustomVideoUrls((prev) => {
+        const next = { ...prev };
+        if (!url) {
+          delete next[lookupKey];
+        } else {
+          next[lookupKey] = url;
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   // Screen Wake Lock (manter tela do celular acesa durante o treino)
   const requestScreenWakeLock = useCallback(async () => {
@@ -2875,6 +2918,7 @@ export default function FitHubMonoPage() {
       exerciseLogs,
       bodyWeightLogs,
       setLogsByDate,
+      customVideoUrls,
     };
     downloadTextFile(
       `fithub-mono-backup-${todayIso}.json`,
@@ -2953,6 +2997,12 @@ export default function FitHubMonoPage() {
       }
       if (result.data.setLogsByDate) {
         setSetLogsByDate(result.data.setLogsByDate);
+      }
+      if (result.data.customVideoUrls) {
+        setCustomVideoUrls((prev) => ({
+          ...prev,
+          ...result.data?.customVideoUrls,
+        }));
       }
 
       if (user && accessMode === 'cloud' && supabase) {
@@ -3710,15 +3760,36 @@ export default function FitHubMonoPage() {
 
                               <td className="py-3.5 px-4">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span
-                                    className={`font-medium ${
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setVideoModalExercise({
+                                        catalogId: ex.catalogId,
+                                        name: ex.name,
+                                        muscleGroup: ex.muscleGroup,
+                                        equipment: ex.equipment,
+                                        validLabel: deloadMode
+                                          ? `${effectiveSetsCount}x ${ex.reps} reps (Deload)`
+                                          : ex.validLabel,
+                                        workKg,
+                                        warmupKg,
+                                        prepKg,
+                                        restSeconds: sanitizeRestSeconds(
+                                          ex.restSeconds,
+                                          90
+                                        ),
+                                      })
+                                    }
+                                    title={`Ver vídeo e execução de ${ex.name}`}
+                                    className={`font-medium text-left inline-flex items-center gap-1.5 group hover:underline transition-colors ${
                                       isChecked
                                         ? 'text-zinc-400 line-through'
                                         : 'text-white'
                                     }`}
                                   >
-                                    {ex.name}
-                                  </span>
+                                    <span>{ex.name}</span>
+                                    <PlayCircle className="w-3.5 h-3.5 shrink-0 text-zinc-400 group-hover:text-white transition-colors" />
+                                  </button>
 
                                   {isSwapped && (
                                     <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-zinc-600 bg-zinc-900 text-zinc-200">
@@ -3753,6 +3824,33 @@ export default function FitHubMonoPage() {
 
                                 <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-zinc-500 mt-1">
                                   <span>{ex.muscleGroup}</span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setVideoModalExercise({
+                                        catalogId: ex.catalogId,
+                                        name: ex.name,
+                                        muscleGroup: ex.muscleGroup,
+                                        equipment: ex.equipment,
+                                        validLabel: deloadMode
+                                          ? `${effectiveSetsCount}x ${ex.reps} reps (Deload)`
+                                          : ex.validLabel,
+                                        workKg,
+                                        warmupKg,
+                                        prepKg,
+                                        restSeconds: sanitizeRestSeconds(
+                                          ex.restSeconds,
+                                          90
+                                        ),
+                                      })
+                                    }
+                                    title={`Assistir vídeo e guia biomecânico de ${ex.name}`}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-700 bg-zinc-900 text-[10px] text-zinc-200 hover:border-white hover:text-white transition-colors"
+                                  >
+                                    <PlayCircle className="w-2.5 h-2.5" />
+                                    Vídeo
+                                  </button>
 
                                   <button
                                     type="button"
@@ -4195,6 +4293,7 @@ export default function FitHubMonoPage() {
               onOpenSharePlan={(planId) =>
                 setShareModalState({ open: true, planId })
               }
+              onPreviewExerciseVideo={(item) => setVideoModalExercise(item)}
             />
           </section>
         )}
@@ -4975,7 +5074,20 @@ export default function FitHubMonoPage() {
           onRestoreOriginal={() =>
             handleRestoreOriginalExercise(swapModalOriginalEx.id)
           }
+          onPreviewExerciseVideo={(item) => setVideoModalExercise(item)}
           onClose={() => setSwapModalOriginalEx(null)}
+        />
+      )}
+
+      {/* Modal: Vídeo de Execução & Guia Biomecânico do Exercício do Momento */}
+      {videoModalExercise && (
+        <ExerciseVideoModal
+          key={`${videoModalExercise.catalogId ?? ''}:${videoModalExercise.name}`}
+          exercise={videoModalExercise}
+          customVideoUrls={customVideoUrls}
+          onSaveCustomVideoUrl={handleSaveCustomVideoUrl}
+          onStartRestTimer={(sec) => startTimerPreset(sec)}
+          onClose={() => setVideoModalExercise(null)}
         />
       )}
 
